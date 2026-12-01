@@ -1,0 +1,106 @@
+import { createHash } from "node:crypto";
+import { ApiError } from "./service.js";
+
+const LEVELS = ["none", "read", "write"];
+const validName = (value) => typeof value === "string" && /^[a-z0-9][a-z0-9-]{0,80}$/.test(value);
+
+// Account sessions are shared; grants are not. Both workspace and owner are
+// part of the key so switching accounts never inherits another owner's grants.
+export function createPermissions({ store, workspace, account, resolveUid, invite }) {
+  const hash = createHash("sha256").update(workspace).digest("hex");
+  let queue = Promise.resolve();
+  async function context() {
+    const current = await account();
+    if (!current?.token || !current.user?.user_id ||
+        (current.expiresAt && Date.parse(current.expiresAt) <= Date.now())) {
+      throw new ApiError(401, "sign_in_required", "Sign in first.");
+    }
+    const key = `permissions:${hash}:${current.user.user_id}`;
+    const saved = await store.get(key);
+    return {
+      current, key,
+      data: saved ?? { roles: { admin: {}, anonymous: {} }, users: {} },
+    };
+  }
+  function mutate(fn) {
+    const result = queue.then(async () => {
+      const ctx = await context();
+      const data = structuredClone(ctx.data);
+      const extra = await fn(data, ctx.current);
+      await store.set(ctx.key, data);
+      return { ...data, ...extra, owner: ctx.current.user.user_id };
+    });
+    queue = result.catch(() => {});
+    return result;
+  }
+  async function list() {
+    const { data, current } = await context();
+    return { ...data, owner: current.user.user_id };
+  }
+  function validateRoles(data, roles) {
+    if (!Array.isArray(roles) || roles.some((name) => !Object.hasOwn(data.roles, name))) {
+      throw new ApiError(400, "invalid_roles", "Select existing roles.");
+    }
+    return [...new Set(roles)];
+  }
+  async function saveRole(name, permissions) {
+    if (!validName(name) || !permissions || typeof permissions !== "object" || Array.isArray(permissions)) {
+      throw new ApiError(400, "invalid_role", "A role name and skill permissions are required.");
+    }
+    if (name === "admin") throw new ApiError(400, "builtin_role", "Admin always has full access.");
+    const grants = Object.create(null);
+    for (const [skill, level] of Object.entries(permissions)) {
+      if (!validName(skill) || !LEVELS.includes(level)) {
+        throw new ApiError(400, "invalid_permission", "Use none, read, or write for each skill app.");
+      }
+      grants[skill] = level;
+    }
+    return mutate((data) => { data.roles[name] = grants; });
+  }
+  async function deleteRole(name) {
+    if (name === "admin" || name === "anonymous") {
+      throw new ApiError(400, "builtin_role", "Built-in roles cannot be removed.");
+    }
+    return mutate((data) => {
+      delete data.roles[name];
+      for (const user of Object.values(data.users)) user.roles = user.roles.filter((role) => role !== name);
+    });
+  }
+  async function assign(uid, roles) {
+    if (typeof uid !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(uid)) {
+      throw new ApiError(400, "invalid_uid", "A user UID is required.");
+    }
+    return mutate((data) => {
+      data.users[uid] = { ...data.users[uid], roles: validateRoles(data, roles) };
+    });
+  }
+  async function inviteUser(email, roles) {
+    // Validate before sending mail. Serializing also prevents lost role edits.
+    return mutate(async (data) => {
+      const selected = validateRoles(data, roles);
+      const result = await invite(email);
+      if (!result.uid) throw new ApiError(502, "invalid_response", "The invitation did not return a UID.");
+      data.users[result.uid] = { email: String(email).trim().toLowerCase(), roles: selected };
+      return { invitation: result };
+    });
+  }
+  async function resolve({ endpointId, skillApp } = {}) {
+    const denied = { endpointId, skillApp: skillApp ?? null, uid: null, roles: [], permission: "none", admin: false, chat: false };
+    try {
+      const { current, data } = await context();
+      const { uid } = await resolveUid(endpointId);
+      if (!uid) return denied;
+      if ((await account())?.token !== current.token) return denied;
+      const roles = uid === current.user.user_id
+        ? ["admin"]
+        : data.users[uid]?.roles?.length ? data.users[uid].roles : ["anonymous"];
+      const admin = roles.includes("admin");
+      const rank = admin ? 2 : Math.max(0, ...roles.map((role) =>
+        LEVELS.indexOf(data.roles[role]?.[skillApp] ?? "none")));
+      return { ...denied, uid, roles, admin, chat: admin, permission: LEVELS[rank] };
+    } catch {
+      return denied;
+    }
+  }
+  return { list, saveRole, deleteRole, assign, inviteUser, resolve };
+}

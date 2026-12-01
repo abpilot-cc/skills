@@ -1,0 +1,364 @@
+import { existsSync, realpathSync } from "node:fs";
+import { join } from "node:path";
+
+import { ApiError, createAccountService } from "./service.js";
+import { createPermissions } from "./permissions.js";
+
+const MAX_BODY_BYTES = 64 * 1024;
+
+// The UI host exposes its shared store to skill apps. Keep a memory fallback so
+// an older host still shows the UI (without persistence) instead of failing to
+// initialize the whole skill.
+function createMemoryStore() {
+  const data = new Map();
+  return {
+    async get(key) {
+      return data.has(key) ? data.get(key) : null;
+    },
+    async set(key, value) {
+      data.set(key, value);
+    },
+    async delete(key) {
+      return data.delete(key);
+    },
+  };
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    let data = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk) => {
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        reject(new ApiError(413, "payload_too_large", "Request body is too large."));
+        req.destroy();
+        return;
+      }
+      data += chunk;
+    });
+    req.on("end", () => {
+      if (!data) {
+        resolve({});
+        return;
+      }
+      try {
+        resolve(JSON.parse(data));
+      } catch {
+        reject(new ApiError(400, "invalid_request", "Request body must be JSON."));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+function requireJson(req) {
+  const type = String(req.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+  if (type !== "application/json") {
+    throw new ApiError(415, "unsupported_media_type", "Content-Type must be application/json.");
+  }
+}
+
+function isLocalRequest(req) {
+  return !req.get("x-abpilot-endpoint-id") && !req.get("x-abpilot-daemon");
+}
+
+// Mutating account actions are host-only even when an external peer was
+// accepted by the same-account authorizer: otherwise a remote caller could sign
+// the host out, delete its endpoint, or trigger verification emails.
+function requireLocal(req) {
+  if (!isLocalRequest(req)) {
+    throw new ApiError(403, "local_only", "This account action can only be run on the host.");
+  }
+}
+
+function route(handler) {
+  return async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    try {
+      const result = await handler(req, res);
+      if (result !== undefined && !res.headersSent) res.json(result);
+    } catch (err) {
+      const status = Number.isInteger(err?.status) ? err.status : 500;
+      if (res.headersSent) return;
+      res.status(status).json({
+        error: err?.code ?? "internal_error",
+        message: err?.message ?? String(err),
+      });
+    }
+  };
+}
+
+export default async function init(app, ctx) {
+  const store = ctx.store ?? createMemoryStore();
+  if (!ctx.store) {
+    console.warn(
+      "[abpilot-login-skill] ctx.store is unavailable; the session will not survive a restart"
+    );
+  }
+
+  const endpointId = () =>
+    typeof ctx.gateway?.endpointId === "function" ? ctx.gateway.endpointId() : null;
+
+  // The host's generic peer primitives. Nothing here is account-specific: the
+  // daemon only knows "read that endpoint's manifest" / "pin that endpoint".
+  // Older hosts may not expose them, and the account still works.
+  const gatewayHost = ctx.gateway ?? null;
+  const workspaces = gatewayHost
+    ? {
+        url: () => gatewayHost.url?.() ?? null,
+        routes: () => gatewayHost.routes?.() ?? [],
+        peerManifests: (labels, options) =>
+          gatewayHost.peerManifests?.(labels, options) ?? Promise.resolve([]),
+        pinPeer: (label) => gatewayHost.pinPeer?.(label) ?? Promise.resolve(null),
+        unpinPeer: (label) => gatewayHost.unpinPeer?.(label) ?? Promise.resolve(null),
+        fetch: (path, init) => gatewayHost.fetch?.(path, init),
+        urlFor: (endpoint, workhash, suffix) =>
+          gatewayHost.urlFor?.(endpoint, workhash, suffix) ?? null,
+      }
+    : null;
+
+  const service = createAccountService({
+    store,
+    auth: app.auth,
+    endpointId,
+    workspaces,
+    externalStatus: () => (typeof ctx.external?.status === "function" ? ctx.external.status() : null),
+    authUrl: process.env.ABPILOT_AUTH_URL,
+  });
+  const permissions = createPermissions({
+    store,
+    workspace: realpathSync(ctx.cwd ?? ctx.appDir),
+    account: service.permissionAccount,
+    resolveUid: service.resolveUid,
+    invite: service.invite,
+  });
+  ctx.external?.permissions?.((input) => permissions.resolve(input));
+
+  // Workspace grants may be managed by another device of the owner account,
+  // but never by an invited admin. Revalidate endpoint ownership for these
+  // sensitive operations rather than trusting an owner flag or cached UID.
+  async function requirePermissionsManager(req) {
+    if (isLocalRequest(req)) return;
+    try {
+      const current = await service.permissionAccount();
+      const caller = String(req.get("x-abpilot-endpoint-id") ?? "").trim();
+      if (current?.token && current.user?.user_id && caller &&
+          (!current.expiresAt || Date.parse(current.expiresAt) > Date.now())) {
+        const { uid } = await service.resolveUid(caller, { force: true });
+        const latest = await service.permissionAccount();
+        if (uid === current.user.user_id && latest?.token === current.token) return;
+      }
+    } catch {
+      // Unknown devices, unavailable auth service and invalid sessions deny.
+    }
+    throw new ApiError(403, "owner_required", "Only the workspace owner's account can manage permissions.");
+  }
+
+  app.auth.require({ login: "/#/login", logout: "/" });
+  app.auth.onLogout(async () => {
+    await service.signOut();
+  });
+
+  // Account APIs are local-only unless the host's external authorizer accepted
+  // the caller as the same account. Static assets stay public so an accepted
+  // peer can load the iframe; every `/api/*` route needs a decision.
+  app.use((req, res, next) => {
+    if (isLocalRequest(req) || req.abpilotOwner === true) return next();
+    if (!req.path.startsWith("/api/")) return next();
+    res.status(403).json({
+      error: "external_denied",
+      message: "Account APIs are local-only. Enable external access to skill apps on the host first.",
+    });
+  });
+
+  if (typeof ctx.external?.authorize === "function") {
+    // Same-account endpoints (including this endpoint reached through the
+    // loopback gateway) may use the whole workspace. Other peers stay subject
+    // to the host's normal external policy.
+    ctx.external.authorize(({ endpointId: caller }) => service.authorize({ endpointId: caller }));
+  }
+
+  // A device that is not admitted yet gets this skill's sign-in screen instead
+  // of the host's 403 page. The page raises the app login through the WebView
+  // bridge (`ABPILOT.login`), which registers the caller's endpoint, so the
+  // host's authorizer admits it on the next load. The gate answers on the
+  // requested path: a redirect would drop the daemon's workspace prefix.
+  if (typeof ctx.external?.gate === "function") {
+    const gateFile = join(ctx.appDir, "gate.html");
+    ctx.external.gate((req, res) => {
+      if (!existsSync(gateFile)) return false;
+      res.setHeader("Cache-Control", "no-store");
+      res.sendFile(gateFile);
+      return true;
+    });
+  }
+
+  // Serve the SPA for in-iframe routes such as /<name>/iframe/login without
+  // touching asset requests. Express.static runs first and falls through here
+  // only when no file matches.
+  const indexFile = join(ctx.appDir, "index.html");
+  app.use("/iframe", (req, res, next) => {
+    if (req.method !== "GET" && req.method !== "HEAD") return next();
+    const last = String(req.path.split("/").pop() ?? "");
+    if (last.includes(".") || !existsSync(indexFile)) return next();
+    res.setHeader("Cache-Control", "no-cache");
+    res.sendFile(indexFile);
+  });
+
+  app.get(
+    "/api/state",
+    route(async () => service.state())
+  );
+
+  // Only the host or another verified device of the owner may manage grants.
+  app.get("/api/permissions", route(async (req) => {
+    await requirePermissionsManager(req);
+    return { ...(await permissions.list()), skills: ctx.external?.skills?.() ?? [] };
+  }));
+  app.put("/api/roles/:name", route(async (req) => {
+    await requirePermissionsManager(req);
+    requireJson(req);
+    return permissions.saveRole(req.params.name, (await readJsonBody(req)).permissions);
+  }));
+  app.delete("/api/roles/:name", route(async (req) => {
+    await requirePermissionsManager(req);
+    return permissions.deleteRole(req.params.name);
+  }));
+  app.put("/api/users/:uid/roles", route(async (req) => {
+    await requirePermissionsManager(req);
+    requireJson(req);
+    return permissions.assign(req.params.uid, (await readJsonBody(req)).roles);
+  }));
+  app.post("/api/invitations", route(async (req) => {
+    await requirePermissionsManager(req);
+    requireJson(req);
+    const body = await readJsonBody(req);
+    return permissions.inviteUser(body.email, body.roles);
+  }));
+
+  // Read-only, compact views for AI/agent callers. `account` answers "who is
+  // signed in and which endpoint is this"; `endpoints` lists the account's
+  // endpoints. Neither returns the token or the auth server URL, and both use
+  // a normal JSON body for the signed-out state.
+  app.get(
+    "/api/ai/account",
+    route(async () => service.aiAccount())
+  );
+
+  app.get(
+    "/api/ai/endpoints",
+    route(async () => service.aiEndpoints())
+  );
+
+  app.get(
+    "/api/ai/workspaces",
+    route(async () => service.aiWorkspaces())
+  );
+
+  // Workspaces are per endpoint. This view joins the account's endpoint list
+  // with each endpoint's own manifest through the host's generic peer APIs.
+  app.get(
+    "/api/workspaces",
+    route(async () => service.listWorkspaces())
+  );
+
+  app.post(
+    "/api/refresh",
+    route(async (req) => {
+      requireLocal(req);
+      return service.refresh();
+    })
+  );
+
+  app.post(
+    "/api/login/request-code",
+    route(async (req) => {
+      requireLocal(req);
+      requireJson(req);
+      const body = await readJsonBody(req);
+      return service.requestCode(body?.email);
+    })
+  );
+
+  app.post(
+    "/api/login/verify",
+    route(async (req) => {
+      requireLocal(req);
+      requireJson(req);
+      const body = await readJsonBody(req);
+      return service.verifyCode(body?.email, body?.code);
+    })
+  );
+
+  app.post(
+    "/api/logout",
+    route(async (req) => {
+      requireLocal(req);
+      return service.signOut();
+    })
+  );
+
+  // Manage the endpoints registered to the signed-in account: list them,
+  // register this one again after removal, or delete a stale device.
+  app.get(
+    "/api/endpoints",
+    route(async () => service.listEndpoints())
+  );
+
+  app.post(
+    "/api/endpoints",
+    route(async (req) => {
+      requireLocal(req);
+      return service.registerEndpoint();
+    })
+  );
+
+  app.delete(
+    "/api/endpoints/:endpoint",
+    route(async (req) => {
+      requireLocal(req);
+      return service.deleteEndpoint(req.params.endpoint);
+    })
+  );
+
+  // Resolve any endpoint to its owner uid. This is the shared helper behind
+  // the external authorizer and is also useful to other skill apps.
+  app.get(
+    "/api/endpoints/:endpoint",
+    route(async (req) => {
+      const result = await service.resolveUid(req.params.endpoint, {
+        force: String(req.query?.force ?? "") === "1",
+      });
+      return result;
+    })
+  );
+
+  // The auth service address stays on the server: the UI only learns whether
+  // the default one or a custom override is in use.
+  app.get(
+    "/api/config",
+    route(async () => service.authServer())
+  );
+
+  app.post(
+    "/api/config",
+    route(async (req) => {
+      requireLocal(req);
+      requireJson(req);
+      const body = await readJsonBody(req);
+      if (body?.reset === true) return service.resetAuthUrl();
+      return service.setAuthUrl(body?.authUrl);
+    })
+  );
+
+  app.reg({
+    title: "Account",
+    icon: "user",
+    description: "Email sign-in, endpoint registration, and same-account access",
+    url: "/",
+  });
+
+  await service.restore();
+}

@@ -1,0 +1,9 @@
+{
+  "dependencies": {
+    "abpilot": "latest"
+  },
+  "private": true,
+  "scripts": {
+    "daemon": "abpilot ui"
+  }
+}

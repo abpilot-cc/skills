@@ -1,0 +1,21 @@
+{
+  "name": "abpilot-login-skill",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Email one-time-code account for ABPilot UI",
+  "abpilot": {
+    "plugin": "index.js",
+    "title": "Account",
+    "icon": "user",
+    "description": "Sign in by email, register this endpoint, and share access with your other devices",
+    "auth": {
+      "login": "/#/login",
+      "logout": "/"
+    },
+    "external": {
+      "enabled": true,
+      "allow": [],
+      "deny": ["/abpilot-login-skill"]
+    }
+  }
+}

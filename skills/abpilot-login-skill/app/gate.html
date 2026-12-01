@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Sign in · ABPilot</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+      }
+      body {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: calc(env(safe-area-inset-top) + 24px) calc(env(safe-area-inset-right) + 24px)
+          calc(env(safe-area-inset-bottom) + 24px) calc(env(safe-area-inset-left) + 24px);
+        background: #f8fafc;
+        color: #0f172a;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+        -webkit-text-size-adjust: 100%;
+      }
+      main {
+        width: 100%;
+        max-width: 24rem;
+        text-align: center;
+      }
+      .mark {
+        margin: 0 0 0.75rem;
+        font-size: 0.72rem;
+        font-weight: 600;
+        letter-spacing: 0.12em;
+        text-transform: uppercase;
+        color: #64748b;
+      }
+      h1 {
+        margin: 0 0 0.6rem;
+        font-size: 1.15rem;
+        line-height: 1.35;
+      }
+      p.body {
+        margin: 0 0 1.4rem;
+        font-size: 0.9rem;
+        line-height: 1.55;
+        color: #475569;
+      }
+      button {
+        width: 100%;
+        min-height: 44px;
+        padding: 0 1rem;
+        border: 0;
+        border-radius: 0.65rem;
+        background: #0284c7;
+        color: #fff;
+        font: inherit;
+        font-size: 0.95rem;
+        font-weight: 600;
+      }
+      button:active {
+        background: #0369a1;
+      }
+      button[hidden] {
+        display: none;
+      }
+      @media (prefers-color-scheme: dark) {
+        body {
+          background: #020617;
+          color: #e2e8f0;
+        }
+        .mark {
+          color: #94a3b8;
+        }
+        p.body {
+          color: #94a3b8;
+        }
+        button {
+          background: #0ea5e9;
+          color: #082f49;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <p class="mark">ABPilot</p>
+      <h1 id="title">Sign in to open this workspace</h1>
+      <p class="body" id="body">
+        This workspace only admits devices registered to its ABPilot account.
+      </p>
+      <button id="action" type="button" hidden>Sign in</button>
+    </main>
+    <noscript>
+      <p class="body">Enable JavaScript, or open this workspace in the ABPilot app.</p>
+    </noscript>
+    <script>
+      (function () {
+        var bridge = window.ABPILOT || null;
+        var title = document.getElementById("title");
+        var body = document.getElementById("body");
+        var action = document.getElementById("action");
+        // The host remembers an unknown endpoint for a short while, so a device
+        // that just signed in can still be denied for a few seconds. Retry with
+        // backoff instead of dropping the user back on an error page.
+        var RETRY_DELAYS = [1000, 2000, 3000, 5000, 10000, 15000, 20000];
+        var key = "abpilot.gate:" + location.pathname;
+
+        function read() {
+          try {
+            var raw = sessionStorage.getItem(key);
+            return raw ? JSON.parse(raw) : null;
+          } catch (err) {
+            return null;
+          }
+        }
+
+        function write(value) {
+          try {
+            if (value) sessionStorage.setItem(key, JSON.stringify(value));
+            else sessionStorage.removeItem(key);
+          } catch (err) {}
+        }
+
+        function show(text, hint, label, onClick) {
+          title.textContent = text;
+          body.textContent = hint;
+          action.textContent = label;
+          action.hidden = false;
+          action.onclick = onClick;
+        }
+
+        function reload() {
+          location.reload();
+        }
+
+        var saved = read();
+
+        // A sign-in already happened on this screen: this load is a retry
+        // through the workspace gate, not a new sign-in. Old records expire so
+        // a device denied again later gets the sign-in prompt instead of a
+        // stale retry loop.
+        if (saved && saved.signedIn && Date.now() - Number(saved.at || 0) < 120000) {
+          var attempt = Number(saved.attempt) || 0;
+          if (attempt < RETRY_DELAYS.length) {
+            saved.attempt = attempt + 1;
+            write(saved);
+            title.textContent = "Registering this device…";
+            body.textContent =
+              "You are signed in. Waiting for this workspace to admit this device.";
+            setTimeout(reload, RETRY_DELAYS[attempt]);
+            return;
+          }
+          write(null);
+          show(
+            "This device is still not admitted",
+            bridge
+              ? "Sign in with the account that owns this workspace, or ask its owner to check the device registration."
+              : "Open this workspace in the ABPilot app on a device signed in to the workspace owner's account.",
+            "Try again",
+            reload
+          );
+          return;
+        }
+
+        if (!bridge || typeof bridge.login !== "function") {
+          show(
+            "Sign in to open this workspace",
+            "Open this workspace in the ABPilot app on a device signed in to the workspace owner's account.",
+            "Retry",
+            reload
+          );
+          return;
+        }
+
+        function signIn() {
+          action.hidden = true;
+          title.textContent = "Sign in to open this workspace";
+          body.textContent =
+            "Use the account that owns this workspace. This device is registered to it after signing in.";
+          var pending;
+          try {
+            pending = bridge.login();
+          } catch (err) {
+            pending = Promise.reject(err);
+          }
+          Promise.resolve(pending).then(
+            function (user) {
+              if (!user) {
+                show(
+                  "Sign in to open this workspace",
+                  "Sign in with the account that owns this workspace.",
+                  "Sign in",
+                  signIn
+                );
+                return;
+              }
+              write({ signedIn: true, attempt: 0, at: Date.now() });
+              reload();
+            },
+            function () {
+              show(
+                "Sign in to open this workspace",
+                "Sign in with the account that owns this workspace.",
+                "Sign in",
+                signIn
+              );
+            }
+          );
+        }
+
+        action.onclick = signIn;
+
+        // Only raise the sheet when this device is actually signed out: a
+        // device signed in to another account gets the explanation instead of a
+        // login prompt loop.
+        var current = bridge.user || null;
+        if (!current && typeof bridge.getLoginUser === "function") {
+          Promise.resolve(bridge.getLoginUser()).then(
+            function (user) {
+              if (user) {
+                show(
+                  "This device is not admitted",
+                  "It is signed in as " +
+                    (user.email || user.name || "another account") +
+                    ". Sign in with the account that owns this workspace.",
+                  "Sign in with another account",
+                  signIn
+                );
+                return;
+              }
+              signIn();
+            },
+            signIn
+          );
+        } else if (current) {
+          show(
+            "This device is not admitted",
+            "It is signed in as " +
+              (current.email || current.name || "another account") +
+              ". Sign in with the account that owns this workspace.",
+            "Sign in with another account",
+            signIn
+          );
+        } else {
+          signIn();
+        }
+      })();
+    </script>
+  </body>
+</html>
