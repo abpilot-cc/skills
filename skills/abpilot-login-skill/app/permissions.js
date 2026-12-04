@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { ApiError } from "./service.js";
+import { ApiError, sessionKey } from "./service.js";
 
 const LEVELS = ["none", "read", "write"];
 const validName = (value) => typeof value === "string" && /^[a-z0-9][a-z0-9-]{0,80}$/.test(value);
@@ -11,7 +11,7 @@ export function createPermissions({ store, workspace, account, resolveUid, invit
   let queue = Promise.resolve();
   async function context() {
     const current = await account();
-    if (!current?.token || !current.user?.user_id ||
+    if (!sessionKey(current) || !current.user?.user_id ||
         (current.expiresAt && Date.parse(current.expiresAt) <= Date.now())) {
       throw new ApiError(401, "sign_in_required", "Sign in first.");
     }
@@ -90,7 +90,7 @@ export function createPermissions({ store, workspace, account, resolveUid, invit
       const { current, data } = await context();
       const { uid } = await resolveUid(endpointId);
       if (!uid) return denied;
-      if ((await account())?.token !== current.token) return denied;
+      if (sessionKey(await account()) !== sessionKey(current)) return denied;
       const roles = uid === current.user.user_id
         ? ["admin"]
         : data.users[uid]?.roles?.length ? data.users[uid].roles : ["anonymous"];

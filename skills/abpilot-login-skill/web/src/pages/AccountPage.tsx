@@ -95,11 +95,13 @@ function Badge({
 
 export default function AccountPage({
   state,
+  devicePlatform,
   notice,
   onNotice,
   onReload,
 }: {
   state: AccountState;
+  devicePlatform?: string;
   notice: string | null;
   onNotice: (message: string | null) => void;
   onReload: () => Promise<void>;
@@ -317,7 +319,7 @@ export default function AccountPage({
         ) : tab === "account" ? (
           <div role="tabpanel" id="panel-account" aria-labelledby="tab-account">
             <Card
-              title="Account"
+              title={devicePlatform && !state.localDesktopLogin ? "Workspace account" : "Account"}
               description={state.error ?? "The stored session is validated against the auth service."}
             >
               <div className="flex items-start gap-3">
@@ -347,14 +349,16 @@ export default function AccountPage({
                 >
                   {busy === "refresh" ? "Checking…" : "Refresh"}
                 </button>
-                <button
-                  type="button"
-                  onClick={() => void signOut()}
+                {devicePlatform && !state.localDesktopLogin ? (
+                  <p className="text-sm text-slate-500">Manage device sign-in in {devicePlatform === "desktop" ? "the ABPilot Desktop menu" : "the ABPilot app settings"}.</p>
+                ) : <button
+                   type="button"
+                   onClick={() => void signOut()}
                   disabled={busy !== null}
                   className="inline-flex min-h-11 items-center justify-center rounded-lg border border-rose-300 bg-white px-3 text-sm font-medium text-rose-700 transition-colors hover:bg-rose-50 disabled:opacity-60 dark:border-rose-900 dark:bg-slate-900 dark:text-rose-300 dark:hover:bg-rose-950"
                 >
                   {busy === "signout" ? "Signing out…" : "Sign out"}
-                </button>
+                </button>}
               </div>
             </Card>
           </div>

@@ -84,6 +84,15 @@ endpoint 名称使用本机 iroh endpoint id（64 位十六进制），满足服
 
 ## 登录流程
 
+Account 页和 `/#/login` 按**当前设备**选择登录：移动 WebView（包括同源 iframe）调用
+`ABPILOT.getLoginUser()` / `ABPILOT.login()`；桌面网关打开本机 Desktop 的原生登录窗口。
+直接打开本机 CLI 地址时，通过仅本机可用的 skill 接口打开同一窗口。取消登录可手动重试。
+设备资料仅用于页面展示，不用来证明工作区所有权。移动端在 App 设置中退出。
+
+新版 Desktop 管理的工作区从受保护的本地接口读取宿主会话，Desktop 持有 JWT 并负责
+endpoint 注册、注销及受限的账号查询。skill 不保存第二份 token，不重复发送验证码。
+独立 CLI 或不支持该能力的旧宿主保留原来的工作区账号流程：
+
 1. `POST /auth/request-code`：本地先校验邮箱格式，再由服务端限流/发信。
 2. `POST /auth/verify-code`：成功后：
    - 把 token、user、过期时间写入 `ctx.store`；
@@ -311,7 +320,7 @@ ctx.external.gate((req, res) => {
 - 页面里调用 `ABPILOT.login()`，由 App 弹出登录；登录后 App 会把**这台设备**的
   endpoint 注册到账号；
 - 随后重载当前 URL；仍被拒绝时按退避重试（宿主对未知 endpoint 有 10 秒负缓存）；
-- 不在 App 内（浏览器直接打开）时只显示“在 ABPilot App 里打开并登录”的提示；
+- 本机 Desktop 网关通过同源 `/auth/session` 和 `/auth/login` 打开原生窗口，其他浏览器提示在 ABPilot 中打开；
 - 已登录成别的账号时不再自动弹登录，改为提示换账号。
 
 非导航请求（`fetch`、XHR）收到 `401 { "error": "sign_in_required" }`；没有注册
@@ -328,8 +337,8 @@ gate 的工作区仍返回原来的 403 页面。gate 不放开 `/api/*`：账�
   - **Account**：邮箱、User ID、会话过期时间，以及 Refresh / Sign out；
   - **Endpoints**：本机 endpoint 未注册时的提示与 **Register this endpoint**，
     endpoint 列表（含本机标记、复制、逐个删除）和 **Refresh list**。
-- `/#/login`（宿主侧栏 Sign in 打开 `/<name>/iframe/#/login`，兼容旧 `/iframe/login` 链接）：邮箱 → 验证码两步，
-  支持重发倒计时、错误提示；登录成功回到账号页。
+- `/#/login`（兼容旧 `/iframe/login` 链接）：App / Desktop 走当前设备原生登录；
+  无原生能力的独立宿主保留邮箱 → 验证码两步，支持重发倒计时和错误提示。
 - 不提供 same-account 访问说明、endpoint owner 查询和 auth server 设置卡片；auth
   service 地址始终留在服务端（用 `ABPILOT_AUTH_URL` 或 `POST /api/config` 切换）。
 - 技术栈：React 19 + Tailwind CSS v4 + Vite + `HashRouter`；相对 API 路径，
@@ -384,7 +393,7 @@ https://5btchlheby6u46iaq7ttx62qdy0tzmut.lambda-url.us-east-1.on.aws
 
 ## 安全注意
 
-- token 只存在本机共享存储中，`/api/state` 永不返回 token。
+- 独立模式的 token 只存在本机共享存储中；原生模式的 token 由对应客户端保管，`/api/state` 永不返回 token。
 - auth service 地址只存在于服务端配置、`ABPILOT_AUTH_URL` 和 `srv` 文档中；
   `/api/state`、`/api/config`、AI 接口和账号页 UI 都不返回、不展示该地址。
 - 外部 authorizer 依赖 daemon 注入的 `x-abpilot-endpoint-id`；客户端伪造的同名

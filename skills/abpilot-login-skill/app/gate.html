@@ -98,8 +98,51 @@
       <p class="body">Enable JavaScript, or open this workspace in the ABPilot app.</p>
     </noscript>
     <script>
-      (function () {
+      (async function () {
         var bridge = window.ABPILOT || null;
+        // This is the browser's local gateway API, deliberately outside the
+        // workspace prefix. Never ask the remote workspace host to sign in.
+        if (!bridge && ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname)) {
+          var authRoot = new URL("auth/", location.origin + "/");
+          var session = async function () {
+            var response = await fetch(new URL("session", authRoot), { cache: "no-store", signal: AbortSignal.timeout(3000) });
+            if (!response.ok || !(response.headers.get("content-type") || "").includes("application/json")) throw new Error("No desktop gateway");
+            var value = await response.json();
+            if (value.desktop !== true) throw new Error("No desktop gateway");
+            var deadline = Date.now() + 45000;
+            while (value.ready === false && Date.now() < deadline) {
+              await new Promise(function (resolve) { setTimeout(resolve, 750); });
+              response = await fetch(new URL("session", authRoot), { cache: "no-store", signal: AbortSignal.timeout(3000) });
+              if (!response.ok) throw new Error("Desktop gateway unavailable");
+              value = await response.json();
+              if (value.desktop !== true) throw new Error("No desktop gateway");
+            }
+            if (value.ready === false) throw new Error("Desktop is still restoring sign-in");
+            return value;
+          };
+          try {
+            var initial = await session();
+            bridge = {
+              user: initial.user,
+              getLoginUser: async function () { return (await session()).user; },
+              login: async function () {
+                var before = await session();
+                var response = await fetch(new URL("login", authRoot), {
+                  method: "POST", headers: { "X-ABPilot-Client": "cli-ui" }, signal: AbortSignal.timeout(5000)
+                });
+                if (!response.ok) throw new Error("Cannot open desktop sign-in");
+                var deadline = Date.now() + 180000;
+                while (Date.now() < deadline) {
+                  await new Promise(function (resolve) { setTimeout(resolve, 750); });
+                  var current = await session();
+                  if (current.user && current.revision !== before.revision) return current.user;
+                  if (!current.open) return null;
+                }
+                return null;
+              }
+            };
+          } catch (err) {}
+        }
         var title = document.getElementById("title");
         var body = document.getElementById("body");
         var action = document.getElementById("action");

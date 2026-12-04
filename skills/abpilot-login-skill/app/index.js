@@ -1,7 +1,7 @@
 import { existsSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 
-import { ApiError, createAccountService } from "./service.js";
+import { ApiError, createAccountService, sessionKey } from "./service.js";
 import { createPermissions } from "./permissions.js";
 
 const MAX_BODY_BYTES = 64 * 1024;
@@ -119,7 +119,17 @@ export default async function init(app, ctx) {
       }
     : null;
 
+  let desktopAccount = ctx.desktopAccount?.available() ? ctx.desktopAccount : null;
+  if (desktopAccount) {
+    try { await desktopAccount.session(); }
+    catch (error) {
+      // An older Desktop has browser sign-in but no workspace account broker.
+      // Transient failures must not reactivate an old workspace credential.
+      if (error.status === 404) desktopAccount = null;
+    }
+  }
   const service = createAccountService({
+    desktopAccount,
     store,
     auth: app.auth,
     endpointId,
@@ -144,11 +154,11 @@ export default async function init(app, ctx) {
     try {
       const current = await service.permissionAccount();
       const caller = String(req.get("x-abpilot-endpoint-id") ?? "").trim();
-      if (current?.token && current.user?.user_id && caller &&
+      if (sessionKey(current) && current.user?.user_id && caller &&
           (!current.expiresAt || Date.parse(current.expiresAt) > Date.now())) {
         const { uid } = await service.resolveUid(caller, { force: true });
         const latest = await service.permissionAccount();
-        if (uid === current.user.user_id && latest?.token === current.token) return;
+        if (uid === current.user.user_id && sessionKey(latest) === sessionKey(current)) return;
       }
     } catch {
       // Unknown devices, unavailable auth service and invalid sessions deny.
@@ -209,8 +219,24 @@ export default async function init(app, ctx) {
 
   app.get(
     "/api/state",
-    route(async () => service.state())
+    route(async (req) => ({ ...(await service.state()), localDesktopLogin: !!desktopAccount && isLocalRequest(req) }))
   );
+
+  // Direct loopback workspace pages aren't served by the browser gateway.
+  // Only those local clients may open *this* Desktop's login window.
+  if (desktopAccount) {
+    app.post("/api/login/desktop", route(async (req) => {
+      requireLocal(req);
+      requireJson(req);
+      await desktopAccount.request({ action: "login" });
+      return { ok: true };
+    }));
+    app.get("/api/login/desktop", route(async (req) => {
+      requireLocal(req);
+      const { user, ready, open } = await desktopAccount.session();
+      return { user, ready, open };
+    }));
+  }
 
   // Only the host or another verified device of the owner may manage grants.
   app.get("/api/permissions", route(async (req) => {

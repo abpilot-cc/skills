@@ -5,6 +5,39 @@ import { ApiError, createAccountService } from "../app/service.js";
 
 const LOCAL_ENDPOINT = "endpoint-local";
 
+test("Desktop sessions replace workspace OTP and drive permission checks without persisting a credential", async () => {
+  const store = createStore(), auth = createAuth();
+  await store.set("account", { token: "old-workspace-token", user: { user_id: "previous" } });
+  let session = { desktop: true, ready: true, user: { id: "alice", email: "a@example.com" }, sessionKey: "instance:1" };
+  const calls = [];
+  const service = createAccountService({ store, auth, endpointId: LOCAL_ENDPOINT, fetch: assert.fail,
+    desktopAccount: {
+      session: async () => session,
+      request: async (input) => {
+        calls.push(input);
+        assert.equal(input.sessionKey, session.sessionKey);
+        if (input.action === "logout") { session = { ...session, user: null }; return { status: 200 }; }
+        return { status: 200, body: { uid: "alice" } };
+      },
+    },
+  });
+  await service.restore();
+  assert.equal(auth.user.id, "alice");
+  assert.equal(await store.get("account"), null);
+  assert.equal((await service.aiAccount()).endpoint.registered, true);
+  assert.doesNotMatch(JSON.stringify(await service.state()), /instance:1|old-workspace-token/);
+  assert.equal(await service.authorize({ endpointId: "mobile" }), true);
+  assert.equal(calls[0].path, "/endpoints/mobile");
+  session = { ...session, sessionKey: "instance:2", user: { id: "bob" } };
+  assert.equal(await service.authorize({ endpointId: "mobile" }), false);
+  assert.equal(auth.user.id, "bob");
+  await assert.rejects(service.requestCode("u@example.com"), { code: "desktop_account" });
+  await assert.rejects(service.verifyCode("u@example.com", "123456"), { code: "desktop_account" });
+  assert.equal((await service.signOut()).signedIn, false);
+  assert.equal(auth.user, null);
+  assert.equal(await service.authorize({ endpointId: LOCAL_ENDPOINT }), false);
+});
+
 test("invitations use normalized email and retain the UID on a rate-limited resend", async () => {
   const store = createStore();
   await store.set("account", { token: "private-token", user: { user_id: "owner" } });

@@ -30,6 +30,10 @@ const REQUEST_TIMEOUT_MS = 10_000;
 const ENDPOINT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+// A Desktop session key is only a generation identifier for the local broker;
+// it is never an auth-service bearer credential.
+export const sessionKey = (account) => account?.desktopSession ?? account?.token;
+
 export class ApiError extends Error {
   constructor(status, code, message) {
     super(message);
@@ -96,6 +100,10 @@ export function createAccountService(options = {}) {
       ? options.endpointId
       : () => options.endpointId ?? null;
   const auth = options.auth ?? null;
+  const desktop = options.desktopAccount ?? null;
+  function standaloneOnly() {
+    if (desktop) throw new ApiError(409, "desktop_account", "Use ABPilot Desktop to manage sign-in.");
+  }
   const externalStatus =
     typeof options.externalStatus === "function" ? options.externalStatus : () => null;
   // Generic host primitives for peer manifests. The account layer is the only
@@ -142,6 +150,7 @@ export function createAccountService(options = {}) {
   }
 
   async function setAuthUrl(value) {
+    standaloneOnly();
     const next = normalizeAuthUrl(value);
     configState = { authUrl: next };
     await store.set(CONFIG_KEY, configState);
@@ -151,6 +160,7 @@ export function createAccountService(options = {}) {
   }
 
   async function resetAuthUrl() {
+    standaloneOnly();
     configState = { authUrl: defaultAuthUrl };
     await store.delete(CONFIG_KEY);
     await clearSession();
@@ -158,6 +168,31 @@ export function createAccountService(options = {}) {
   }
 
   async function loadAccount() {
+    if (desktop) {
+      const session = await desktop.session();
+      if (session?.desktop && !loaded) {
+        // A confirmed broker supersedes the workspace credential without
+        // unregistering the device that the native host now owns.
+        await store.delete(ACCOUNT_KEY);
+        await store.delete(CACHE_KEY);
+      }
+      if (!session?.desktop || !session.ready || !session.user?.id || !session.sessionKey) {
+        if (account || !loaded) auth?.clear();
+        loaded = true;
+        account = null;
+        return null;
+      }
+      if (account?.desktopSession !== session.sessionKey) {
+        account = {
+          desktopSession: session.sessionKey,
+          user: normalizeUser({ user_id: session.user.id, email: session.user.email }),
+          endpoint: endpointId(), endpointUid: session.user.id,
+        };
+        syncAuthUser();
+      }
+      loaded = true;
+      return account;
+    }
     if (!loaded) {
       const saved = await store.get(ACCOUNT_KEY);
       account = saved && typeof saved === "object" && !Array.isArray(saved) ? saved : null;
@@ -167,6 +202,7 @@ export function createAccountService(options = {}) {
   }
 
   async function writeAccount(next) {
+    standaloneOnly();
     account = next;
     loaded = true;
     await store.set(ACCOUNT_KEY, next);
@@ -207,6 +243,17 @@ export function createAccountService(options = {}) {
       notFoundOk = false,
       timeout = REQUEST_TIMEOUT_MS,
     } = options;
+    if (desktop) {
+      const result = await desktop.request({ sessionKey: token, method, path, body });
+      if (result.status === 404 && notFoundOk) return { status: 404, body: null };
+      if (!(result.status >= 200 && result.status < 300)) {
+        const error = new ApiError(result.status || 502, result.body?.error || "account_error",
+          result.body?.message || "Desktop account request failed.");
+        error.uid = result.body?.uid;
+        throw error;
+      }
+      return result;
+    }
     // The stored override is only read here; it is never returned to callers.
     const base = `${(await ensureAuthUrl())}/`;
     const url = new URL(String(path).replace(/^\/+/, ""), base);
@@ -313,6 +360,7 @@ export function createAccountService(options = {}) {
   // -------------------------------------------------------------------------
 
   async function ensureEndpoint(current = account) {
+    if (desktop) return; // The native login completes registration before publishing the profile.
     if (!current?.token) return null;
     const local = endpointId();
     if (!local) {
@@ -383,10 +431,10 @@ export function createAccountService(options = {}) {
     }
 
     const current = await loadAccount();
-    if (!current?.token) throw new ApiError(401, "unauthorized", "Sign in first.");
+    if (!sessionKey(current)) throw new ApiError(401, "unauthorized", "Sign in first.");
 
     const local = endpointId();
-    if (name === local && current.user?.user_id) {
+    if (!desktop && name === local && current.user?.user_id) {
       return {
         endpoint: name,
         uid: current.user.user_id,
@@ -395,7 +443,7 @@ export function createAccountService(options = {}) {
       };
     }
 
-    if (!force) {
+    if (!force && !desktop) {
       const hit = await cachedUid(name);
       if (hit) {
         return {
@@ -412,12 +460,12 @@ export function createAccountService(options = {}) {
 
     const request = (async () => {
       const result = await srv(`/endpoints/${encodeURIComponent(name)}`, {
-        token: current.token,
+        token: sessionKey(current),
         notFoundOk: true,
       });
       const uid = result.body?.uid ?? null;
       // Do not write a lookup made with a session that has since changed.
-      if (account?.token === current.token) await setCachedUid(name, uid);
+      if (!desktop && account?.token === current.token) await setCachedUid(name, uid);
       return {
         endpoint: name,
         uid,
@@ -437,11 +485,11 @@ export function createAccountService(options = {}) {
   async function authorize({ endpointId: caller } = {}) {
     const name = String(caller ?? "").trim();
     const current = await loadAccount();
-    if (!current?.token || !current.user?.user_id || !name) return false;
-    if (name === endpointId()) return true;
+    if (!sessionKey(current) || !current.user?.user_id || !name) return false;
+    if (!desktop && name === endpointId()) return true;
     try {
       const { uid } = await resolveUid(name);
-      return Boolean(uid) && uid === current.user.user_id;
+      return Boolean(uid) && uid === current.user.user_id && sessionKey(await loadAccount()) === sessionKey(current);
     } catch {
       return false;
     }
@@ -453,8 +501,8 @@ export function createAccountService(options = {}) {
 
   async function listEndpoints() {
     const current = await loadAccount();
-    if (!current?.token) throw new ApiError(401, "unauthorized", "Sign in first.");
-    const result = await srv("/endpoints", { token: current.token });
+    if (!sessionKey(current)) throw new ApiError(401, "unauthorized", "Sign in first.");
+    const result = await srv("/endpoints", { token: sessionKey(current) });
     const rows = Array.isArray(result.body?.endpoints) ? result.body.endpoints : [];
     const local = endpointId();
     return {
@@ -471,7 +519,7 @@ export function createAccountService(options = {}) {
 
   async function registerEndpoint() {
     const current = await loadAccount();
-    if (!current?.token) throw new ApiError(401, "unauthorized", "Sign in first.");
+    if (!sessionKey(current)) throw new ApiError(401, "unauthorized", "Sign in first.");
     await ensureEndpoint(current);
     return state();
   }
@@ -481,13 +529,16 @@ export function createAccountService(options = {}) {
       throw new ApiError(400, "invalid_endpoint", "endpoint is invalid");
     }
     const current = await loadAccount();
-    if (!current?.token) throw new ApiError(401, "unauthorized", "Sign in first.");
+    if (!sessionKey(current)) throw new ApiError(401, "unauthorized", "Sign in first.");
+    if (desktop && target === endpointId()) {
+      throw new ApiError(409, "desktop_account", "Sign out of Desktop to remove this device.");
+    }
 
     let status = 200;
     try {
       const result = await srv(`/endpoints/${encodeURIComponent(target)}`, {
         method: "DELETE",
-        token: current.token,
+        token: sessionKey(current),
         notFoundOk: true,
       });
       status = result.status;
@@ -634,7 +685,7 @@ export function createAccountService(options = {}) {
     const current = await loadAccount();
     const local = endpointId();
     const result = {
-      signedIn: Boolean(current?.token && current.user?.user_id),
+      signedIn: Boolean(sessionKey(current) && current.user?.user_id),
       user_id: current?.user?.user_id ?? null,
       endpoint: local,
       gateway: typeof workspaces?.url === "function" ? workspaces.url() : null,
@@ -712,7 +763,7 @@ export function createAccountService(options = {}) {
     const current = await loadAccount();
     const local = endpointId();
     return {
-      signedIn: Boolean(current?.token && current.user?.user_id),
+      signedIn: Boolean(sessionKey(current) && current.user?.user_id),
       user: current?.user?.user_id
         ? {
             user_id: current.user.user_id,
@@ -724,7 +775,7 @@ export function createAccountService(options = {}) {
         local,
         name: current?.endpoint ?? null,
         registered: Boolean(
-          local && current?.endpoint === local && current?.endpointRegisteredAt
+          local && current?.endpoint === local && (desktop || current?.endpointRegisteredAt)
         ),
         uid: current?.endpointUid ?? null,
         registeredAt: current?.endpointRegisteredAt ?? null,
@@ -736,7 +787,7 @@ export function createAccountService(options = {}) {
   // empty list rather than a 401 so an agent can answer "no endpoints".
   async function aiEndpoints() {
     const current = await loadAccount();
-    if (!current?.token || !current.user?.user_id) {
+    if (!sessionKey(current) || !current.user?.user_id) {
       return { signedIn: false, user_id: null, endpoints: [] };
     }
     const list = await listEndpoints();
@@ -758,6 +809,7 @@ export function createAccountService(options = {}) {
   // -------------------------------------------------------------------------
 
   async function requestCode(email) {
+    standaloneOnly();
     const address = normalizeEmail(email);
     if (!EMAIL_RE.test(address)) {
       throw new ApiError(400, "invalid_email", "Enter a valid email address.");
@@ -767,6 +819,7 @@ export function createAccountService(options = {}) {
   }
 
   async function verifyCode(email, code) {
+    standaloneOnly();
     const address = normalizeEmail(email);
     const value = String(code ?? "").trim();
     if (!EMAIL_RE.test(address)) {
@@ -834,6 +887,13 @@ export function createAccountService(options = {}) {
 
   async function signOut() {
     const current = await loadAccount();
+    if (desktop) {
+      if (current) {
+        const result = await desktop.request({ action: "logout", sessionKey: current.desktopSession });
+        if (result.status !== 200) throw new ApiError(409, "session_changed", "The Desktop session changed.");
+      }
+      return { ...(await state()), endpointRemoved: !!current };
+    }
     let endpointRemoved = false;
     let message = null;
 
@@ -861,6 +921,7 @@ export function createAccountService(options = {}) {
   }
 
   async function refresh() {
+    if (desktop) return state();
     const current = await loadAccount();
     if (!current?.token) return state();
     try {
@@ -893,6 +954,11 @@ export function createAccountService(options = {}) {
   }
 
   async function restore() {
+    if (desktop) {
+      auth?.clear();
+      try { await loadAccount(); } catch { /* retry on the next request */ }
+      return;
+    }
     await loadConfig();
     const current = await loadAccount();
     if (current?.token) {
@@ -911,15 +977,16 @@ export function createAccountService(options = {}) {
     const external = externalStatus();
     const cache = await readCache();
     return {
-      authServer: await authServer(),
-      signedIn: Boolean(current?.token && current.user?.user_id),
+      desktopManaged: !!desktop,
+      authServer: desktop ? { custom: false } : await authServer(),
+      signedIn: Boolean(sessionKey(current) && current.user?.user_id),
       user: current?.user ?? null,
       name: displayName(current?.user),
       endpoint: {
         local,
         name: current?.endpoint ?? null,
         registered: Boolean(
-          local && current?.endpoint === local && current?.endpointRegisteredAt
+          local && current?.endpoint === local && (desktop || current?.endpointRegisteredAt)
         ),
         uid: current?.endpointUid ?? null,
         registeredAt: current?.endpointRegisteredAt ?? null,
@@ -948,10 +1015,10 @@ export function createAccountService(options = {}) {
       const normalized = normalizeEmail(email);
       if (!EMAIL_RE.test(normalized)) throw new ApiError(400, "invalid_email", "Enter a valid email address.");
       const current = await loadAccount();
-      if (!current?.token) throw new ApiError(401, "unauthorized", "Sign in first.");
+      if (!sessionKey(current)) throw new ApiError(401, "unauthorized", "Sign in first.");
       try {
         return (await srv("/invitations", {
-          method: "POST", token: current.token, body: { email: normalized },
+          method: "POST", token: sessionKey(current), body: { email: normalized },
         })).body;
       } catch (err) {
         // srv preserves a reserved UID even when this inviter is rate-limited.
