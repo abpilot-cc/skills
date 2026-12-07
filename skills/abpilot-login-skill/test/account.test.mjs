@@ -267,6 +267,36 @@ test("endpoint -> uid lookups are cached unless forced", async () => {
   );
 });
 
+test("revalidate skips a positive uid but reuses a fresh miss", async () => {
+  const { service, server, result } = await loggedInService();
+  server.registry.set("peer-owned", result.user.user_id);
+  const lookupCalls = () =>
+    server.calls.filter((call) => call.path === "/endpoints/peer-owned").length;
+
+  assert.equal((await service.resolveUid("peer-owned")).cached, false);
+  assert.equal(lookupCalls(), 1);
+  assert.equal((await service.resolveUid("peer-owned")).cached, true);
+  assert.equal(lookupCalls(), 1);
+
+  // An identity-less permission check revalidates the caller, so a positive
+  // entry cannot outlive a sign-out this host never observed.
+  const revalidated = await service.resolveUid("peer-owned", { revalidate: true });
+  assert.equal(revalidated.cached, false);
+  assert.equal(lookupCalls(), 2);
+
+  // A fresh miss is still reused: a signed-out peer must not drive one
+  // auth-service request per asset.
+  server.registry.delete("peer-owned");
+  const missing = await service.resolveUid("peer-owned", { revalidate: true });
+  assert.equal(missing.uid, null);
+  assert.equal(missing.cached, false);
+  assert.equal(lookupCalls(), 3);
+  const cachedMiss = await service.resolveUid("peer-owned", { revalidate: true });
+  assert.equal(cachedMiss.uid, null);
+  assert.equal(cachedMiss.cached, true);
+  assert.equal(lookupCalls(), 3);
+});
+
 test("same-account endpoints are authorized, other accounts are not", async () => {
   const { service, server, result } = await loggedInService();
   server.registry.set("peer-owned", result.user.user_id);

@@ -101,8 +101,17 @@ export function createPermissions({ store, workspace, account, resolveUid, invit
         // An account-change notification arrives precisely when a caller's uid
         // may have just changed, so a cached lookup can deny the delivery that
         // would have fixed the cache. Re-resolve the sender for that route.
+        //
+        // Every fallback revalidates too, not just an identity-less one: a
+        // device that signed out removes its registry entry without notifying
+        // this host, so a cached positive mapping must not keep admitting it.
+        // Keying this only on the presence of the header would let a caller
+        // send a bogus assertion to keep the stale entry. A still-fresh negative
+        // result and an in-flight lookup are reused, so an unknown or
+        // signed-out peer cannot drive one auth-service request per asset.
         ({ uid } = await resolveUid(endpointId, {
           force: path === "/api/notifications",
+          revalidate: true,
         }));
       }
       if (!uid) return denied;

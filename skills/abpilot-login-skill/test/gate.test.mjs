@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -213,4 +215,62 @@ test("same-account remote devices manage workspace grants, not host credentials"
   offline = true;
   assert.equal((await request("get /api/permissions")).status, 403, "cached owner cannot authorize management offline");
   assert.equal((await request("post /api/logout")).body.error, "local_only");
+});
+
+test("a signed-out device loses access even though its uid looked up recently", async (t) => {
+  const store = createStore();
+  const endpoint = "owner-device";
+  await store.set("account", {
+    token: "owner-token",
+    user: { user_id: "owner", email: "owner@example.com" },
+    endpoint,
+    endpointUid: "owner",
+    endpointRegisteredAt: "2026-01-01T00:00:00Z",
+    expiresAt: "2099-01-01T00:00:00Z",
+  });
+  // Seed the owner's workspace grants: an invited account may read `notes`.
+  const hash = createHash("sha256").update(realpathSync(APP_DIR)).digest("hex");
+  await store.set(`permissions:${hash}:owner`, {
+    roles: { admin: {}, anonymous: { notes: "read" } },
+    users: {},
+  });
+
+  let registered = true;
+  t.mock.method(globalThis, "fetch", async (url) => {
+    const path = new URL(url).pathname;
+    const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
+    if (path === "/auth/me") return json({ user: { user_id: "owner", email: "owner@example.com" } });
+    if (path === "/endpoints/peer") {
+      return registered
+        ? json({ endpoint: "peer", uid: "guest" })
+        : json({ error: "endpoint_not_found", message: "not found" }, 404);
+    }
+    throw new Error(`Unexpected request: ${path}`);
+  });
+
+  let permissions = null;
+  await init(createApp(), {
+    appDir: APP_DIR,
+    store,
+    gateway: { endpointId: () => endpoint },
+    external: {
+      status: () => null,
+      skills: () => ["notes"],
+      permissions: (handler) => {
+        permissions = handler;
+      },
+    },
+  });
+  assert.equal(typeof permissions, "function");
+
+  const signedIn = await permissions({ endpointId: "peer", skillApp: "notes" });
+  assert.equal(signedIn.uid, "guest");
+  assert.equal(signedIn.permission, "read");
+
+  // The peer signs out: its registry entry disappears, but this host receives no
+  // notification. The positive uid it just cached must not keep admitting it.
+  registered = false;
+  const signedOut = await permissions({ endpointId: "peer", skillApp: "notes", identity: "forged" });
+  assert.equal(signedOut.uid, null);
+  assert.equal(signedOut.permission, "none");
 });

@@ -480,12 +480,18 @@ export function createAccountService(options = {}) {
     await persistCache(generation);
   }
 
-  async function cachedUid(endpoint, { force = false } = {}) {
+  async function cachedUid(endpoint, { force = false, revalidate = false } = {}) {
     const cache = await readCache();
     const hit = cache.endpoints[endpoint];
     if (!hit || force) return null;
     const ttl = hit.uid ? UID_TTL_MS : UID_MISS_TTL_MS;
     if (Date.now() - Number(hit.at ?? 0) >= ttl) return null;
+    // An identity-less caller may have signed out since this entry was written.
+    // Sign-out removes its registry entry but cannot notify this host, so a
+    // cached positive mapping must not keep admitting it. A negative entry is
+    // still reused: it cannot grant access, and it keeps a signed-out peer from
+    // driving a registry lookup per request.
+    if (revalidate && hit.uid) return null;
     return hit;
   }
 
@@ -579,7 +585,7 @@ export function createAccountService(options = {}) {
     }
   }
 
-  async function resolveUid(endpoint, { force = false } = {}) {
+  async function resolveUid(endpoint, { force = false, revalidate = false } = {}) {
     const name = String(endpoint ?? "").trim();
     if (!name) throw new ApiError(400, "invalid_endpoint", "endpoint is required");
     if (!ENDPOINT_RE.test(name)) {
@@ -604,7 +610,7 @@ export function createAccountService(options = {}) {
     // external request; the session-scoped invalidation in `loadAccount` keeps
     // the entries correct across sign-in, sign-out and account switches.
     if (!force) {
-      const hit = await cachedUid(name);
+      const hit = await cachedUid(name, { revalidate });
       if (hit) {
         return {
           endpoint: name,

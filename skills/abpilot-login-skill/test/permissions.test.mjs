@@ -63,7 +63,11 @@ test("notification delivery re-resolves the sender instead of trusting the uid c
     workspace: "/workspace/a",
     account: async () => ({ token: "secret", user: { user_id: "owner" } }),
     resolveUid: async (endpoint, options = {}) => {
-      calls.push({ endpoint, force: options.force === true });
+      calls.push({
+        endpoint,
+        force: options.force === true,
+        revalidate: options.revalidate === true,
+      });
       return { uid: endpoint === "own" ? "owner" : null };
     },
     invite: async () => ({ uid: "guest", sent: true }),
@@ -75,10 +79,10 @@ test("notification delivery re-resolves the sender instead of trusting the uid c
     path: "/api/notifications",
   });
   assert.equal(notification.admin, true);
-  assert.deepEqual(calls.at(-1), { endpoint: "own", force: true });
+  assert.deepEqual(calls.at(-1), { endpoint: "own", force: true, revalidate: true });
 
   await service.resolve({ endpointId: "own", skillApp: null });
-  assert.deepEqual(calls.at(-1), { endpoint: "own", force: false });
+  assert.deepEqual(calls.at(-1), { endpoint: "own", force: false, revalidate: true });
 });
 
 test("a verified gateway identity is authoritative and skips the registry lookup", async () => {
@@ -110,6 +114,68 @@ test("a verified gateway identity is authoritative and skips the registry lookup
   result = await service.resolve({ endpointId: "peer", skillApp: "notes", identity: "bad" });
   assert.equal(result.uid, "guest");
   assert.deepEqual(calls, ["peer"]);
+});
+
+test("a caller that cannot prove its identity is revalidated after sign-out instead of trusting a cached uid", async () => {
+  // Model the real service: a positive lookup is cached, a fresh negative one is
+  // reused, and a fallback lookup asks for revalidation.
+  const registry = new Map([["peer", "guest"]]);
+  const cache = new Map();
+  const calls = [];
+  const saved = new Map();
+  const service = createPermissions({
+    store: {
+      get: async (key) => structuredClone(saved.get(key)),
+      set: async (key, value) => saved.set(key, structuredClone(value)),
+    },
+    workspace: "/workspace/a",
+    account: async () => ({ token: "secret", user: { user_id: "owner" } }),
+    resolveUid: async (endpoint, options = {}) => {
+      calls.push({
+        endpoint,
+        force: options.force === true,
+        revalidate: options.revalidate === true,
+      });
+      const hit = cache.get(endpoint);
+      if (hit && !options.force && !(options.revalidate && hit.uid)) return hit;
+      const uid = registry.get(endpoint) ?? null;
+      const result = { endpoint, uid, cached: false };
+      cache.set(endpoint, { ...result, cached: true });
+      return result;
+    },
+    verifyIdentity: async (token, endpoint) =>
+      token === "fresh" ? { sub: "guest", ep: endpoint } : null,
+    invite: async () => ({ uid: "guest", sent: true }),
+  });
+  await service.saveRole("anonymous", { notes: "read" });
+
+  // The peer is signed in and its endpoint is registered.
+  const signedIn = await service.resolve({ endpointId: "peer", skillApp: "notes" });
+  assert.equal(signedIn.uid, "guest");
+  assert.equal(signedIn.permission, "read");
+  assert.deepEqual(calls.at(-1), { endpoint: "peer", force: false, revalidate: true });
+
+  // Signing out removes the registry entry, but the host received no
+  // notification. The cached positive lookup must not keep admitting the device,
+  // and a bogus assertion must not be able to keep that stale entry alive.
+  registry.delete("peer");
+  const signedOut = await service.resolve({
+    endpointId: "peer",
+    skillApp: "notes",
+    identity: "forged",
+  });
+  assert.equal(signedOut.uid, null);
+  assert.equal(signedOut.permission, "none");
+
+  // A caller that can still prove its identity is admitted offline even though
+  // the registry no longer lists it.
+  const proven = await service.resolve({
+    endpointId: "peer",
+    skillApp: "notes",
+    identity: "fresh",
+  });
+  assert.equal(proven.uid, "guest");
+  assert.equal(proven.permission, "read");
 });
 
 test("workspace and owner isolation, persistence, deletion, validation and concurrent edits", async () => {
