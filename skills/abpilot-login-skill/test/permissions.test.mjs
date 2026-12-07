@@ -25,6 +25,9 @@ test("default roles require sign-in; owner is always admin and unknown endpoints
   assert.equal((await service.resolve({ endpointId: "guest", skillApp: "notes" })).permission, "none");
   await service.saveRole("anonymous", { notes: "read" });
   assert.equal((await service.resolve({ endpointId: "guest", skillApp: "notes" })).permission, "read");
+  // The shell ranks the caller's best grant, so a user who can read one skill
+  // still opens the workspace instead of the no-permission page.
+  assert.equal((await service.resolve({ endpointId: "guest", skillApp: null })).permission, "read");
   assert.equal((await service.resolve({ endpointId: "missing", skillApp: "notes" })).permission, "none");
   setAccount(null);
   assert.equal((await service.resolve({ endpointId: "own", skillApp: "notes" })).permission, "none");
@@ -47,6 +50,66 @@ test("email invitations bind UID to multiple roles; max grant and admin-only AI"
   assert.equal(result.permission, "write");
   await service.assign("guest", []);
   assert.equal((await service.resolve({ endpointId: "guest", skillApp: "notes" })).permission, "none");
+});
+
+test("notification delivery re-resolves the sender instead of trusting the uid cache", async () => {
+  const calls = [];
+  const saved = new Map();
+  const service = createPermissions({
+    store: {
+      get: async (key) => structuredClone(saved.get(key)),
+      set: async (key, value) => saved.set(key, structuredClone(value)),
+    },
+    workspace: "/workspace/a",
+    account: async () => ({ token: "secret", user: { user_id: "owner" } }),
+    resolveUid: async (endpoint, options = {}) => {
+      calls.push({ endpoint, force: options.force === true });
+      return { uid: endpoint === "own" ? "owner" : null };
+    },
+    invite: async () => ({ uid: "guest", sent: true }),
+  });
+
+  const notification = await service.resolve({
+    endpointId: "own",
+    skillApp: null,
+    path: "/api/notifications",
+  });
+  assert.equal(notification.admin, true);
+  assert.deepEqual(calls.at(-1), { endpoint: "own", force: true });
+
+  await service.resolve({ endpointId: "own", skillApp: null });
+  assert.deepEqual(calls.at(-1), { endpoint: "own", force: false });
+});
+
+test("a verified gateway identity is authoritative and skips the registry lookup", async () => {
+  const calls = [];
+  const saved = new Map();
+  const service = createPermissions({
+    store: {
+      get: async (key) => structuredClone(saved.get(key)),
+      set: async (key, value) => saved.set(key, structuredClone(value)),
+    },
+    workspace: "/workspace/a",
+    account: async () => ({ token: "secret", user: { user_id: "owner" } }),
+    resolveUid: async (endpoint) => {
+      calls.push(endpoint);
+      return { uid: endpoint === "peer" ? "guest" : null };
+    },
+    verifyIdentity: async (token, endpoint) =>
+      token === "good" ? { sub: "guest", ep: endpoint } : null,
+    invite: async () => ({ uid: "guest", sent: true }),
+  });
+  await service.saveRole("anonymous", { notes: "read" });
+
+  let result = await service.resolve({ endpointId: "peer", skillApp: "notes", identity: "good" });
+  assert.equal(result.uid, "guest");
+  assert.equal(result.permission, "read");
+  assert.deepEqual(calls, []);
+
+  // An invalid/expired/unknown assertion falls back to the registry.
+  result = await service.resolve({ endpointId: "peer", skillApp: "notes", identity: "bad" });
+  assert.equal(result.uid, "guest");
+  assert.deepEqual(calls, ["peer"]);
 });
 
 test("workspace and owner isolation, persistence, deletion, validation and concurrent edits", async () => {

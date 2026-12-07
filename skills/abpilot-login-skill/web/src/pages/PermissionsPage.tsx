@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { ComponentProps } from "react";
 import { api, errorMessage } from "../lib/api";
+import type { AccountState } from "../lib/types";
 
 type Level = "none" | "read" | "write";
 type Grants = Record<string, Level>;
@@ -35,10 +36,16 @@ export default function PermissionsPage() {
   const [email, setEmail] = useState("");
   const [selected, setSelected] = useState<string[]>([]);
   const [notice, setNotice] = useState("");
+  const [cache, setCache] = useState<AccountState["cache"] | null>(null);
+  const [cacheBusy, setCacheBusy] = useState(false);
 
   async function reload() {
-    const next = await api<Snapshot>("permissions");
+    const [next, status] = await Promise.all([
+      api<Snapshot>("permissions"),
+      api<AccountState>("state").catch(() => null),
+    ]);
     setData(next);
+    setCache(status?.cache ?? null);
     return next;
   }
   useEffect(() => { void reload().catch((err) => setError(errorMessage(err))); }, []);
@@ -51,6 +58,21 @@ export default function PermissionsPage() {
     try { await action(); await reload(); setNotice("Permissions saved."); }
     catch (err) { setError(errorMessage(err)); }
     finally { setBusy(false); }
+  }
+  async function clearCache() {
+    setCacheBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const result = await api<{ cleared: number }>("cache/clear", { method: "POST" });
+      await reload();
+      setNotice(
+        result.cleared > 0
+          ? `Cleared ${result.cleared} cached permission lookup${result.cleared === 1 ? "" : "s"}.`
+          : "The permission cache was already empty."
+      );
+    } catch (err) { setError(errorMessage(err)); }
+    finally { setCacheBusy(false); }
   }
   function rolePicker(value: string[], change: (roles: string[]) => void) {
     return <div className="flex flex-wrap gap-2">
@@ -67,6 +89,24 @@ export default function PermissionsPage() {
     {error && <p role="alert" className="break-words text-sm text-rose-600">{error}</p>}
     {notice && <p role="status" className="text-sm text-emerald-600">{notice}</p>}
     {!data ? <button className={button} onClick={() => void run(reload)} disabled={busy}>Reload permissions</button> : <>
+      <section className="min-w-0 rounded-xl border border-slate-200 p-4 dark:border-slate-800">
+        <h2 className="text-sm font-semibold">Permission cache</h2>
+        <p className="mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+          Endpoint-to-UID lookups are cached briefly to keep permission checks fast. Clear them to
+          force the next request to ask the auth service again, for example after changing the
+          account on another device.
+        </p>
+        <p className="mt-2 text-sm">
+          {cache
+            ? `${cache.entries} cached lookup${cache.entries === 1 ? "" : "s"}${
+                cache.updatedAt ? ` · updated ${new Date(cache.updatedAt).toLocaleString()}` : ""
+              }`
+            : "Cache status unavailable."}
+        </p>
+        <button className={`${button} mt-2`} disabled={busy || cacheBusy} onClick={() => void clearCache()}>
+          {cacheBusy ? "Clearing…" : "Clear permission cache"}
+        </button>
+      </section>
       <section className="min-w-0 rounded-xl border border-slate-200 p-4 dark:border-slate-800">
         <h2 className="mb-3 text-sm font-semibold">Roles</h2>
         <div className="flex flex-wrap gap-2">

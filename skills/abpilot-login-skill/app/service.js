@@ -13,22 +13,40 @@
 // lookups are cached there so an external request does not hit the network
 // every time.
 
+import { keyFromValue, keysFromJwks, verifyIdentityToken } from "./identity.js";
+
 export const DEFAULT_AUTH_URL =
   "https://5btchlheby6u46iaq7ttx62qdy0tzmut.lambda-url.us-east-1.on.aws";
 
 const ACCOUNT_KEY = "account";
 const CONFIG_KEY = "config";
 const CACHE_KEY = "uid-cache";
+const IDENTITY_KEY = "identity-key";
+
+// The account service publishes its Ed25519 verification key. Cache it long
+// enough that admission checks are offline, and fall back to the last copy when
+// the service is unreachable (a signed token stays valid while it has not
+// expired).
+const IDENTITY_KEY_TTL_MS = 60 * 60 * 1000;
+const IDENTITY_KEY_TIMEOUT_MS = 4000;
 
 const UID_TTL_MS = 5 * 60 * 1000;
 // A device that just signed in is registered immediately, so a short negative
 // TTL keeps the sign-in gate from waiting a full minute for its retry. It is
 // still long enough that unknown peers cannot drive a lookup per request.
 const UID_MISS_TTL_MS = 10 * 1000;
+// The account's endpoint list changes only on sign-in, sign-out, registration
+// and removal. Those all invalidate this cache, so the TTL is only a backstop
+// for a change another device made while its notification was missed.
+const ENDPOINTS_TTL_MS = 60 * 1000;
 const REQUEST_TIMEOUT_MS = 10_000;
 
 const ENDPOINT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+// A Desktop session key is only a generation identifier for the local broker;
+// it is never an auth-service bearer credential.
+export const sessionKey = (account) => account?.desktopSession ?? account?.token;
 
 export class ApiError extends Error {
   constructor(status, code, message) {
@@ -96,18 +114,45 @@ export function createAccountService(options = {}) {
       ? options.endpointId
       : () => options.endpointId ?? null;
   const auth = options.auth ?? null;
+  const desktop = options.desktopAccount ?? null;
+  function standaloneOnly() {
+    if (desktop) throw new ApiError(409, "desktop_account", "Use ABPilot Desktop to manage sign-in.");
+  }
   const externalStatus =
     typeof options.externalStatus === "function" ? options.externalStatus : () => null;
   // Generic host primitives for peer manifests. The account layer is the only
   // place that knows these endpoints belong to one user; the daemon does not.
   const workspaces = options.workspaces ?? null;
   const defaultAuthUrl = normalizeAuthUrl(options.authUrl || DEFAULT_AUTH_URL);
+  // Optional offline override: a raw base64url Ed25519 public key or a PEM
+  // document. Workspace hosts that cannot or should not fetch the JWKS use it.
+  const identityPublicKey = String(
+    options.identityPublicKey || process.env.ABPILOT_IDENTITY_PUBLIC_KEY || ""
+  ).trim();
 
   let loaded = false;
   let account = null;
   let configState = null;
   let cacheState = null;
   let cacheWrites = Promise.resolve();
+  // Cached `/endpoints` response for the current session. Kept in memory only:
+  // the account list is cheap to re-fetch after a restart and a persisted copy
+  // could outlive the credential it belongs to.
+  let endpointsState = null;
+  // Cached gateway-identity verification key: `{ at, keys, issuer }`.
+  let identityKeyState = null;
+  let identityKeyInflight = null;
+  // Bumped on every invalidation so a lookup that started before a sign-out
+  // cannot write its result into the new session's cache.
+  let cacheGeneration = 0;
+  // Desktop sessions are generations of one broker; a new key means a different
+  // account (or a signed-out device). The uid cache describes exactly one
+  // session, so remember the key it was built for.
+  let cacheSession = null;
+  // Serialize account-change handling: a notification, a verify-code response,
+  // and a desktop session poll can all arrive at once, and each invalidates the
+  // same cache.
+  let applyQueue = Promise.resolve();
   const inflight = new Map();
 
   // -------------------------------------------------------------------------
@@ -142,6 +187,7 @@ export function createAccountService(options = {}) {
   }
 
   async function setAuthUrl(value) {
+    standaloneOnly();
     const next = normalizeAuthUrl(value);
     configState = { authUrl: next };
     await store.set(CONFIG_KEY, configState);
@@ -151,6 +197,7 @@ export function createAccountService(options = {}) {
   }
 
   async function resetAuthUrl() {
+    standaloneOnly();
     configState = { authUrl: defaultAuthUrl };
     await store.delete(CONFIG_KEY);
     await clearSession();
@@ -158,6 +205,43 @@ export function createAccountService(options = {}) {
   }
 
   async function loadAccount() {
+    if (desktop) {
+      const session = await desktop.session();
+      if (session?.desktop && !loaded) {
+        // A confirmed broker supersedes the workspace credential without
+        // unregistering the device that the native host now owns.
+        await store.delete(ACCOUNT_KEY);
+        await store.delete(CACHE_KEY);
+      }
+      const nextSession =
+        session?.desktop && session.ready && session.user?.id && session.sessionKey
+          ? session.sessionKey
+          : null;
+      // A changed key (sign-in, sign-out, account switch) invalidates every
+      // endpoint -> uid lookup. Desktop keeps the JWT, so the cache cannot be
+      // shared across sessions the way a standalone token's could.
+      if (cacheSession !== nextSession) {
+        await resetCache();
+        invalidateEndpoints();
+        cacheSession = nextSession;
+      }
+      if (!nextSession) {
+        if (account || !loaded) auth?.clear();
+        loaded = true;
+        account = null;
+        return null;
+      }
+      if (account?.desktopSession !== session.sessionKey) {
+        account = {
+          desktopSession: session.sessionKey,
+          user: normalizeUser({ user_id: session.user.id, email: session.user.email }),
+          endpoint: endpointId(), endpointUid: session.user.id,
+        };
+        syncAuthUser();
+      }
+      loaded = true;
+      return account;
+    }
     if (!loaded) {
       const saved = await store.get(ACCOUNT_KEY);
       account = saved && typeof saved === "object" && !Array.isArray(saved) ? saved : null;
@@ -167,6 +251,7 @@ export function createAccountService(options = {}) {
   }
 
   async function writeAccount(next) {
+    standaloneOnly();
     account = next;
     loaded = true;
     await store.set(ACCOUNT_KEY, next);
@@ -190,6 +275,7 @@ export function createAccountService(options = {}) {
     loaded = true;
     cacheState = null;
     inflight.clear();
+    invalidateEndpoints();
     await store.delete(ACCOUNT_KEY);
     await store.delete(CACHE_KEY);
     if (auth) auth.clear();
@@ -207,6 +293,17 @@ export function createAccountService(options = {}) {
       notFoundOk = false,
       timeout = REQUEST_TIMEOUT_MS,
     } = options;
+    if (desktop) {
+      const result = await desktop.request({ sessionKey: token, method, path, body });
+      if (result.status === 404 && notFoundOk) return { status: 404, body: null };
+      if (!(result.status >= 200 && result.status < 300)) {
+        const error = new ApiError(result.status || 502, result.body?.error || "account_error",
+          result.body?.message || "Desktop account request failed.");
+        error.uid = result.body?.uid;
+        throw error;
+      }
+      return result;
+    }
     // The stored override is only read here; it is never returned to callers.
     const base = `${(await ensureAuthUrl())}/`;
     const url = new URL(String(path).replace(/^\/+/, ""), base);
@@ -256,6 +353,74 @@ export function createAccountService(options = {}) {
   }
 
   // -------------------------------------------------------------------------
+  // gateway identity assertions
+  // -------------------------------------------------------------------------
+
+  function identityKeysFromDocument(body) {
+    const keys = keysFromJwks(body);
+    if (keys.size === 0) return null;
+    return {
+      at: Date.now(),
+      keys,
+      issuer: typeof body?.issuer === "string" ? body.issuer : null,
+    };
+  }
+
+  async function loadIdentityKeys() {
+    if (identityKeyState && Date.now() - identityKeyState.at < IDENTITY_KEY_TTL_MS) {
+      return identityKeyState;
+    }
+    if (identityKeyInflight) return identityKeyInflight;
+    const base = await ensureAuthUrl();
+    identityKeyInflight = (async () => {
+      try {
+        const response = await fetchImpl(`${base}/.well-known/abpilot-identity.json`, {
+          headers: { accept: "application/json" },
+          signal: AbortSignal.timeout(IDENTITY_KEY_TIMEOUT_MS),
+        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const body = await response.json();
+        const next = identityKeysFromDocument(body);
+        if (!next) throw new Error("The identity document has no usable key.");
+        identityKeyState = next;
+        try {
+          await store.set(IDENTITY_KEY, { at: next.at, jwks: body });
+        } catch {}
+        return next;
+      } finally {
+        identityKeyInflight = null;
+      }
+    })();
+    try {
+      return await identityKeyInflight;
+    } catch {
+      if (identityKeyState) return identityKeyState;
+      // Offline or a service that predates this feature: reuse the last key.
+      const saved = await store.get(IDENTITY_KEY);
+      const cached = saved && typeof saved === "object" ? identityKeysFromDocument(saved.jwks) : null;
+      if (cached) identityKeyState = cached;
+      return cached;
+    }
+  }
+
+  // Verify a scoped gateway assertion offline. Returns its claims or null; the
+  // caller falls back to the registry lookup when verification is impossible.
+  async function verifyIdentity(token, callerEndpoint) {
+    const value = String(token ?? "").trim();
+    const endpoint = String(callerEndpoint ?? "").trim();
+    if (!value || !endpoint) return null;
+    // An explicit key is authoritative: never touch the network for it.
+    const override = keyFromValue(identityPublicKey);
+    const state = override.size > 0 ? { keys: override, issuer: null } : await loadIdentityKeys();
+    if (!state) return null;
+    return verifyIdentityToken(value, {
+      keys: state.keys,
+      endpointId: endpoint,
+      issuer: state.issuer,
+    });
+  }
+
+  // -------------------------------------------------------------------------
   // endpoint -> uid cache (shared store)
   // -------------------------------------------------------------------------
 
@@ -274,10 +439,12 @@ export function createAccountService(options = {}) {
     return cacheState;
   }
 
-  function persistCache() {
+  function persistCache(generation = cacheGeneration) {
     cacheWrites = cacheWrites
       .then(async () => {
+        if (generation !== cacheGeneration) return;
         const state = await readCache();
+        if (generation !== cacheGeneration) return;
         state.updatedAt = Date.now();
         await store.set(CACHE_KEY, state);
       })
@@ -285,10 +452,32 @@ export function createAccountService(options = {}) {
     return cacheWrites;
   }
 
-  async function setCachedUid(endpoint, uid) {
+  // Invalidate every lookup. The queued writes must finish before the delete:
+  // otherwise a write enqueued before a sign-out could land afterwards and
+  // resurrect a stale endpoint -> uid entry.
+  async function resetCache() {
+    cacheGeneration += 1;
+    cacheState = { endpoints: {}, updatedAt: 0 };
+    inflight.clear();
+    try {
+      await cacheWrites;
+      await store.delete(CACHE_KEY);
+    } catch {}
+    return cacheState;
+  }
+
+  // The endpoint list is a separate account-scoped projection. Drop it whenever
+  // the session or the registration set changes so the next reader re-fetches.
+  function invalidateEndpoints() {
+    endpointsState = null;
+  }
+
+  async function setCachedUid(endpoint, uid, generation = cacheGeneration) {
+    if (generation !== cacheGeneration) return;
     const cache = await readCache();
+    if (generation !== cacheGeneration) return;
     cache.endpoints[endpoint] = { uid: uid ?? null, at: Date.now() };
-    await persistCache();
+    await persistCache(generation);
   }
 
   async function cachedUid(endpoint, { force = false } = {}) {
@@ -308,11 +497,24 @@ export function createAccountService(options = {}) {
     return true;
   }
 
+  // Drop every endpoint -> uid lookup without touching the account. The next
+  // permission check asks the auth service again, which is the escape hatch
+  // when a grant looks stale after an account change the host did not observe.
+  // The local endpoint needs no warm-up entry because `resolveUid` answers it
+  // straight from the session.
+  async function clearPermissionCache() {
+    const cache = await readCache();
+    const cleared = Object.keys(cache.endpoints).length;
+    await resetCache();
+    return { cleared, ...(await state()) };
+  }
+
   // -------------------------------------------------------------------------
   // endpoint registry
   // -------------------------------------------------------------------------
 
   async function ensureEndpoint(current = account) {
+    if (desktop) return; // The native login completes registration before publishing the profile.
     if (!current?.token) return null;
     const local = endpointId();
     if (!local) {
@@ -331,6 +533,7 @@ export function createAccountService(options = {}) {
 
     let uid = null;
     let created = false;
+    const generation = cacheGeneration;
     try {
       try {
         const result = await srv("/endpoints", {
@@ -364,7 +567,8 @@ export function createAccountService(options = {}) {
       current.endpointRegisteredAt = new Date().toISOString();
       current.endpointError = null;
       await writeAccount(current);
-      await setCachedUid(local, current.endpointUid);
+      await setCachedUid(local, current.endpointUid, generation);
+      invalidateEndpoints();
       return { endpoint: local, uid: current.endpointUid, created };
     } catch (err) {
       if (account?.token === current.token) {
@@ -383,7 +587,7 @@ export function createAccountService(options = {}) {
     }
 
     const current = await loadAccount();
-    if (!current?.token) throw new ApiError(401, "unauthorized", "Sign in first.");
+    if (!sessionKey(current)) throw new ApiError(401, "unauthorized", "Sign in first.");
 
     const local = endpointId();
     if (name === local && current.user?.user_id) {
@@ -395,6 +599,10 @@ export function createAccountService(options = {}) {
       };
     }
 
+    // The cache also applies in desktop-managed mode. Desktop only brokers the
+    // lookup, so an uncached entry would mean one auth-service round trip per
+    // external request; the session-scoped invalidation in `loadAccount` keeps
+    // the entries correct across sign-in, sign-out and account switches.
     if (!force) {
       const hit = await cachedUid(name);
       if (hit) {
@@ -410,14 +618,17 @@ export function createAccountService(options = {}) {
       if (pending) return pending;
     }
 
+    const generation = cacheGeneration;
     const request = (async () => {
       const result = await srv(`/endpoints/${encodeURIComponent(name)}`, {
-        token: current.token,
+        token: sessionKey(current),
         notFoundOk: true,
       });
       const uid = result.body?.uid ?? null;
       // Do not write a lookup made with a session that has since changed.
-      if (account?.token === current.token) await setCachedUid(name, uid);
+      if (account && sessionKey(account) === sessionKey(current)) {
+        await setCachedUid(name, uid, generation);
+      }
       return {
         endpoint: name,
         uid,
@@ -434,14 +645,23 @@ export function createAccountService(options = {}) {
     }
   }
 
-  async function authorize({ endpointId: caller } = {}) {
+  async function authorize({ endpointId: caller, identity } = {}) {
     const name = String(caller ?? "").trim();
     const current = await loadAccount();
-    if (!current?.token || !current.user?.user_id || !name) return false;
+    if (!sessionKey(current) || !current.user?.user_id || !name) return false;
     if (name === endpointId()) return true;
+    if (identity) {
+      const claims = await verifyIdentity(identity, name);
+      if (claims) {
+        return (
+          claims.sub === current.user.user_id &&
+          sessionKey(await loadAccount()) === sessionKey(current)
+        );
+      }
+    }
     try {
       const { uid } = await resolveUid(name);
-      return Boolean(uid) && uid === current.user.user_id;
+      return Boolean(uid) && uid === current.user.user_id && sessionKey(await loadAccount()) === sessionKey(current);
     } catch {
       return false;
     }
@@ -451,27 +671,51 @@ export function createAccountService(options = {}) {
   // endpoint management
   // -------------------------------------------------------------------------
 
-  async function listEndpoints() {
-    const current = await loadAccount();
-    if (!current?.token) throw new ApiError(401, "unauthorized", "Sign in first.");
-    const result = await srv("/endpoints", { token: current.token });
-    const rows = Array.isArray(result.body?.endpoints) ? result.body.endpoints : [];
+  // The account's registered endpoints. The result is cached in memory for
+  // `ENDPOINTS_TTL_MS` and invalidated by every mutation and account
+  // notification, so opening the devices tab, listing workspaces, or an agent
+  // polling `aiEndpoints` does not become one auth-service round trip each time.
+  function endpointRows(current, rows) {
     const local = endpointId();
-    return {
-      endpoints: rows
-        .filter((row) => row && typeof row.endpoint === "string")
-        .map((row) => ({
-          endpoint: row.endpoint,
-          created_at: typeof row.created_at === "string" ? row.created_at : null,
-          current: row.endpoint === local,
-          registered: row.endpoint === current.endpoint,
-        })),
-    };
+    return rows
+      .filter((row) => row && typeof row.endpoint === "string")
+      .map((row) => ({
+        endpoint: row.endpoint,
+        created_at: typeof row.created_at === "string" ? row.created_at : null,
+        current: row.endpoint === local,
+        registered: row.endpoint === current.endpoint,
+      }));
+  }
+
+  async function listEndpoints({ fresh = false } = {}) {
+    const current = await loadAccount();
+    const key = sessionKey(current);
+    if (!key) throw new ApiError(401, "unauthorized", "Sign in first.");
+
+    const hit = endpointsState;
+    if (
+      !fresh &&
+      hit &&
+      hit.key === key &&
+      Date.now() - hit.at < ENDPOINTS_TTL_MS
+    ) {
+      return { endpoints: endpointRows(current, hit.rows) };
+    }
+
+    const result = await srv("/endpoints", { token: key });
+    const rows = Array.isArray(result.body?.endpoints) ? result.body.endpoints : [];
+    // A sign-out or account switch may have landed while the request was in
+    // flight; never cache a different session's list. A `fresh` read exists to
+    // answer one caller (the fan-out) and deliberately leaves the cache alone.
+    if (!fresh && account && sessionKey(account) === key) {
+      endpointsState = { key, at: Date.now(), rows };
+    }
+    return { endpoints: endpointRows(current, rows) };
   }
 
   async function registerEndpoint() {
     const current = await loadAccount();
-    if (!current?.token) throw new ApiError(401, "unauthorized", "Sign in first.");
+    if (!sessionKey(current)) throw new ApiError(401, "unauthorized", "Sign in first.");
     await ensureEndpoint(current);
     return state();
   }
@@ -481,13 +725,16 @@ export function createAccountService(options = {}) {
       throw new ApiError(400, "invalid_endpoint", "endpoint is invalid");
     }
     const current = await loadAccount();
-    if (!current?.token) throw new ApiError(401, "unauthorized", "Sign in first.");
+    if (!sessionKey(current)) throw new ApiError(401, "unauthorized", "Sign in first.");
+    if (desktop && target === endpointId()) {
+      throw new ApiError(409, "desktop_account", "Sign out of Desktop to remove this device.");
+    }
 
     let status = 200;
     try {
       const result = await srv(`/endpoints/${encodeURIComponent(target)}`, {
         method: "DELETE",
-        token: current.token,
+        token: sessionKey(current),
         notFoundOk: true,
       });
       status = result.status;
@@ -505,6 +752,7 @@ export function createAccountService(options = {}) {
     // A removed endpoint must not keep passing the same-account authorizer
     // from a stale cache entry, and the daemon should stop dialling it.
     await forgetCachedUid(target);
+    invalidateEndpoints();
     try {
       await workspaces?.unpinPeer?.(target);
     } catch {}
@@ -634,7 +882,7 @@ export function createAccountService(options = {}) {
     const current = await loadAccount();
     const local = endpointId();
     const result = {
-      signedIn: Boolean(current?.token && current.user?.user_id),
+      signedIn: Boolean(sessionKey(current) && current.user?.user_id),
       user_id: current?.user?.user_id ?? null,
       endpoint: local,
       gateway: typeof workspaces?.url === "function" ? workspaces.url() : null,
@@ -712,7 +960,7 @@ export function createAccountService(options = {}) {
     const current = await loadAccount();
     const local = endpointId();
     return {
-      signedIn: Boolean(current?.token && current.user?.user_id),
+      signedIn: Boolean(sessionKey(current) && current.user?.user_id),
       user: current?.user?.user_id
         ? {
             user_id: current.user.user_id,
@@ -724,7 +972,7 @@ export function createAccountService(options = {}) {
         local,
         name: current?.endpoint ?? null,
         registered: Boolean(
-          local && current?.endpoint === local && current?.endpointRegisteredAt
+          local && current?.endpoint === local && (desktop || current?.endpointRegisteredAt)
         ),
         uid: current?.endpointUid ?? null,
         registeredAt: current?.endpointRegisteredAt ?? null,
@@ -736,7 +984,7 @@ export function createAccountService(options = {}) {
   // empty list rather than a 401 so an agent can answer "no endpoints".
   async function aiEndpoints() {
     const current = await loadAccount();
-    if (!current?.token || !current.user?.user_id) {
+    if (!sessionKey(current) || !current.user?.user_id) {
       return { signedIn: false, user_id: null, endpoints: [] };
     }
     const list = await listEndpoints();
@@ -754,10 +1002,74 @@ export function createAccountService(options = {}) {
   }
 
   // -------------------------------------------------------------------------
+  // account-change notifications
+  //
+  // The gateway identity assertion is the authoritative way a peer learns a
+  // caller's uid, so a remote permission check no longer depends on a
+  // notification arriving first. The generic `account` notification is kept as
+  // a best-effort legacy hint: an older peer may still deliver one, and a local
+  // change (reported by the host) revalidates this endpoint's own session.
+  // -------------------------------------------------------------------------
+
+  async function applyAccountChange({ source = null } = {}) {
+    const run = async () => {
+      const local = String(endpointId() ?? "").trim().toLowerCase();
+      const from = String(source ?? "").trim().toLowerCase();
+      const remote = Boolean(from) && from !== local;
+
+      // An older peer's hint only tells us its registry entry may be stale.
+      // Forget that one cache entry; the identity assertion covers the rest.
+      if (remote) {
+        await forgetCachedUid(from);
+        invalidateEndpoints();
+        const current = await loadAccount();
+        return {
+          signedIn: Boolean(sessionKey(current) && current.user?.user_id),
+          uid: null,
+          remote: true,
+        };
+      }
+
+      // A local change is authoritative for this endpoint: the credential may
+      // have been revoked, renewed or switched, so revalidate it and re-register
+      // this device before serving the next request.
+      // The uid cache describes one account. A sign-in, sign-out or switch
+      // invalidates every entry, so a stale grant cannot outlive the session.
+      await resetCache();
+      invalidateEndpoints();
+
+      try {
+        await refresh();
+      } catch {}
+      const current = await loadAccount();
+      const signedIn = Boolean(sessionKey(current) && current.user?.user_id);
+      let uid = null;
+      if (signedIn && local) {
+        if (!desktop) {
+          try {
+            await ensureEndpoint(current);
+          } catch {}
+        }
+        const latest = await loadAccount();
+        uid = latest?.endpointUid ?? latest?.user?.user_id ?? null;
+        if (uid) await setCachedUid(local, uid);
+      }
+      return { signedIn, uid };
+    };
+    const result = applyQueue.then(run, run);
+    applyQueue = result.then(
+      () => undefined,
+      () => undefined
+    );
+    return result;
+  }
+
+  // -------------------------------------------------------------------------
   // login / logout
   // -------------------------------------------------------------------------
 
   async function requestCode(email) {
+    standaloneOnly();
     const address = normalizeEmail(email);
     if (!EMAIL_RE.test(address)) {
       throw new ApiError(400, "invalid_email", "Enter a valid email address.");
@@ -767,6 +1079,7 @@ export function createAccountService(options = {}) {
   }
 
   async function verifyCode(email, code) {
+    standaloneOnly();
     const address = normalizeEmail(email);
     const value = String(code ?? "").trim();
     if (!EMAIL_RE.test(address)) {
@@ -829,11 +1142,21 @@ export function createAccountService(options = {}) {
       endpointWarning = err.message;
     }
 
+    // The account's other endpoints learn this device's uid from the signed
+    // gateway identity assertion on the next request, so no notification
+    // fan-out is needed here.
     return { ...(await state()), warning: endpointWarning };
   }
 
   async function signOut() {
     const current = await loadAccount();
+    if (desktop) {
+      if (current) {
+        const result = await desktop.request({ action: "logout", sessionKey: current.desktopSession });
+        if (result.status !== 200) throw new ApiError(409, "session_changed", "The Desktop session changed.");
+      }
+      return { ...(await state()), endpointRemoved: !!current };
+    }
     let endpointRemoved = false;
     let message = null;
 
@@ -861,6 +1184,7 @@ export function createAccountService(options = {}) {
   }
 
   async function refresh() {
+    if (desktop) return state();
     const current = await loadAccount();
     if (!current?.token) return state();
     try {
@@ -893,6 +1217,11 @@ export function createAccountService(options = {}) {
   }
 
   async function restore() {
+    if (desktop) {
+      auth?.clear();
+      try { await loadAccount(); } catch { /* retry on the next request */ }
+      return;
+    }
     await loadConfig();
     const current = await loadAccount();
     if (current?.token) {
@@ -911,15 +1240,16 @@ export function createAccountService(options = {}) {
     const external = externalStatus();
     const cache = await readCache();
     return {
-      authServer: await authServer(),
-      signedIn: Boolean(current?.token && current.user?.user_id),
+      desktopManaged: !!desktop,
+      authServer: desktop ? { custom: false } : await authServer(),
+      signedIn: Boolean(sessionKey(current) && current.user?.user_id),
       user: current?.user ?? null,
       name: displayName(current?.user),
       endpoint: {
         local,
         name: current?.endpoint ?? null,
         registered: Boolean(
-          local && current?.endpoint === local && current?.endpointRegisteredAt
+          local && current?.endpoint === local && (desktop || current?.endpointRegisteredAt)
         ),
         uid: current?.endpointUid ?? null,
         registeredAt: current?.endpointRegisteredAt ?? null,
@@ -948,10 +1278,10 @@ export function createAccountService(options = {}) {
       const normalized = normalizeEmail(email);
       if (!EMAIL_RE.test(normalized)) throw new ApiError(400, "invalid_email", "Enter a valid email address.");
       const current = await loadAccount();
-      if (!current?.token) throw new ApiError(401, "unauthorized", "Sign in first.");
+      if (!sessionKey(current)) throw new ApiError(401, "unauthorized", "Sign in first.");
       try {
         return (await srv("/invitations", {
-          method: "POST", token: current.token, body: { email: normalized },
+          method: "POST", token: sessionKey(current), body: { email: normalized },
         })).body;
       } catch (err) {
         // srv preserves a reserved UID even when this inviter is rate-limited.
@@ -969,8 +1299,11 @@ export function createAccountService(options = {}) {
     restore,
     state,
     resolveUid,
+    verifyIdentity,
     authorize,
     ensureEndpoint,
+    applyAccountChange,
+    clearPermissionCache,
     listEndpoints,
     registerEndpoint,
     deleteEndpoint,

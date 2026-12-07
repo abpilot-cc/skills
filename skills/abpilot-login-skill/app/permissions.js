@@ -1,17 +1,17 @@
 import { createHash } from "node:crypto";
-import { ApiError } from "./service.js";
+import { ApiError, sessionKey } from "./service.js";
 
 const LEVELS = ["none", "read", "write"];
 const validName = (value) => typeof value === "string" && /^[a-z0-9][a-z0-9-]{0,80}$/.test(value);
 
 // Account sessions are shared; grants are not. Both workspace and owner are
 // part of the key so switching accounts never inherits another owner's grants.
-export function createPermissions({ store, workspace, account, resolveUid, invite }) {
+export function createPermissions({ store, workspace, account, resolveUid, invite, verifyIdentity }) {
   const hash = createHash("sha256").update(workspace).digest("hex");
   let queue = Promise.resolve();
   async function context() {
     const current = await account();
-    if (!current?.token || !current.user?.user_id ||
+    if (!sessionKey(current) || !current.user?.user_id ||
         (current.expiresAt && Date.parse(current.expiresAt) <= Date.now())) {
       throw new ApiError(401, "sign_in_required", "Sign in first.");
     }
@@ -84,20 +84,46 @@ export function createPermissions({ store, workspace, account, resolveUid, invit
       return { invitation: result };
     });
   }
-  async function resolve({ endpointId, skillApp } = {}) {
+  async function resolve({ endpointId, skillApp, path, identity } = {}) {
     const denied = { endpointId, skillApp: skillApp ?? null, uid: null, roles: [], permission: "none", admin: false, chat: false };
     try {
       const { current, data } = await context();
-      const { uid } = await resolveUid(endpointId);
+      // A gateway identity assertion is signed by the account service, bound to
+      // the transport-authenticated caller endpoint and short-lived, so its uid
+      // is authoritative without a registry lookup. Older clients send none;
+      // fall back to the endpoint -> uid registry for them.
+      let uid = null;
+      if (identity && typeof verifyIdentity === "function") {
+        const claims = await verifyIdentity(String(identity), endpointId);
+        if (claims?.sub) uid = claims.sub;
+      }
+      if (!uid) {
+        // An account-change notification arrives precisely when a caller's uid
+        // may have just changed, so a cached lookup can deny the delivery that
+        // would have fixed the cache. Re-resolve the sender for that route.
+        ({ uid } = await resolveUid(endpointId, {
+          force: path === "/api/notifications",
+        }));
+      }
       if (!uid) return denied;
-      if ((await account())?.token !== current.token) return denied;
+      if (sessionKey(await account()) !== sessionKey(current)) return denied;
       const roles = uid === current.user.user_id
         ? ["admin"]
         : data.users[uid]?.roles?.length ? data.users[uid].roles : ["anonymous"];
       const admin = roles.includes("admin");
-      const rank = admin ? 2 : Math.max(0, ...roles.map((role) =>
-        LEVELS.indexOf(data.roles[role]?.[skillApp] ?? "none")));
-      return { ...denied, uid, roles, admin, chat: admin, permission: LEVELS[rank] };
+      // A specific skill ranks that skill only. The shell (no skill app) ranks
+      // the caller's best grant so a signed-in user who can read one skill still
+      // opens the workspace, while an account with no grant at all is denied.
+      const rank = admin
+        ? 2
+        : skillApp
+          ? Math.max(0, ...roles.map((role) =>
+              LEVELS.indexOf(data.roles[role]?.[skillApp] ?? "none")))
+          : Math.max(0, ...roles
+              .flatMap((role) => Object.values(data.roles[role] ?? {}))
+              .map((level) => LEVELS.indexOf(level)));
+      const email = uid === current.user.user_id ? current.user.email : data.users[uid]?.email;
+      return { ...denied, uid, ...(email ? { email } : {}), roles, admin, chat: admin, permission: LEVELS[rank] };
     } catch {
       return denied;
     }

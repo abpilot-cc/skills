@@ -5,6 +5,45 @@ import { ApiError, createAccountService } from "../app/service.js";
 
 const LOCAL_ENDPOINT = "endpoint-local";
 
+test("Desktop sessions replace workspace OTP and drive permission checks without persisting a credential", async () => {
+  const store = createStore(), auth = createAuth();
+  await store.set("account", { token: "old-workspace-token", user: { user_id: "previous" } });
+  let session = { desktop: true, ready: true, user: { id: "alice", email: "a@example.com" }, sessionKey: "instance:1" };
+  const calls = [];
+  const service = createAccountService({ store, auth, endpointId: LOCAL_ENDPOINT, fetch: assert.fail,
+    desktopAccount: {
+      session: async () => session,
+      request: async (input) => {
+        calls.push(input);
+        assert.equal(input.sessionKey, session.sessionKey);
+        if (input.action === "logout") { session = { ...session, user: null }; return { status: 200 }; }
+        return { status: 200, body: { uid: "alice" } };
+      },
+    },
+  });
+  await service.restore();
+  assert.equal(auth.user.id, "alice");
+  assert.equal(await store.get("account"), null);
+  assert.equal((await service.aiAccount()).endpoint.registered, true);
+  assert.doesNotMatch(JSON.stringify(await service.state()), /instance:1|old-workspace-token/);
+  assert.equal(await service.authorize({ endpointId: "mobile" }), true);
+  assert.equal(calls[0].path, "/endpoints/mobile");
+  // The uid lookup is cached even when Desktop brokers the account, so a busy
+  // external caller does not turn every request into an auth-service round trip.
+  assert.equal(await service.authorize({ endpointId: "mobile" }), true);
+  assert.equal(calls.length, 1);
+  assert.equal((await service.state()).cache.entries, 1);
+  session = { ...session, sessionKey: "instance:2", user: { id: "bob" } };
+  assert.equal(await service.authorize({ endpointId: "mobile" }), false);
+  assert.equal(calls.length, 2);
+  assert.equal(auth.user.id, "bob");
+  await assert.rejects(service.requestCode("u@example.com"), { code: "desktop_account" });
+  await assert.rejects(service.verifyCode("u@example.com", "123456"), { code: "desktop_account" });
+  assert.equal((await service.signOut()).signedIn, false);
+  assert.equal(auth.user, null);
+  assert.equal(await service.authorize({ endpointId: LOCAL_ENDPOINT }), false);
+});
+
 test("invitations use normalized email and retain the UID on a rate-limited resend", async () => {
   const store = createStore();
   await store.set("account", { token: "private-token", user: { user_id: "owner" } });
@@ -263,6 +302,29 @@ test("endpoints can be listed and removed from the account", async () => {
     (await service.listEndpoints()).endpoints.map((item) => item.endpoint),
     [LOCAL_ENDPOINT]
   );
+});
+
+test("the endpoint list is cached until a mutation invalidates it", async () => {
+  const { service, server, result } = await loggedInService();
+  server.registry.set("peer-two", result.user.user_id);
+  const listCalls = () =>
+    server.calls.filter((call) => call.path === "/endpoints" && call.method === "GET").length;
+
+  assert.equal(listCalls(), 0);
+  const first = await service.listEndpoints();
+  assert.equal(first.endpoints.length, 2);
+  const second = await service.listEndpoints();
+  assert.deepEqual(second.endpoints, first.endpoints);
+  assert.equal(listCalls(), 1);
+
+  // Removing a device drops the projection, so the next read is authoritative.
+  await service.deleteEndpoint("peer-two");
+  const after = await service.listEndpoints();
+  assert.deepEqual(
+    after.endpoints.map((item) => item.endpoint),
+    [LOCAL_ENDPOINT]
+  );
+  assert.equal(listCalls(), 2);
 });
 
 test("removing the local endpoint keeps the session and allows re-registration", async () => {
@@ -525,4 +587,102 @@ test("workspaces join the account's endpoints with each device's manifest", asyn
   assert.equal(sleeping.online, false);
   assert.equal(sleeping.error, "the peer did not answer");
   assert.deepEqual(sleeping.workspaces, []);
+});
+
+test("sign-in and sign-out no longer fan out peer notifications", async () => {
+  const fetched = [];
+  const workspaces = {
+    url: () => "http://127.0.0.1:49405",
+    peerManifests: async (labels) =>
+      labels.map((endpointId) => ({
+        endpointId,
+        online: true,
+        workspaces: [{ workhash: "aaaabbbbccddeeff" }],
+        error: null,
+      })),
+    fetch: async (path, init = {}) => {
+      fetched.push({ path, method: init.method, body: init.body });
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    },
+    pinPeer: async () => ({}),
+    unpinPeer: async () => ({}),
+    urlFor: () => null,
+  };
+  const { service, server, result } = await loggedInService({ workspaces });
+  server.registry.set("peer-remote", result.user.user_id);
+
+  // Sign-in already ran inside `loggedInService`; the gateway identity
+  // assertion replaces the old account-change fan-out.
+  assert.deepEqual(fetched, []);
+
+  await service.signOut();
+  assert.deepEqual(fetched, []);
+});
+
+test("a remote account change invalidates only the sender and defers the lookup", async () => {
+  const { service, server, result } = await loggedInService();
+  server.registry.set("peer-owned", result.user.user_id);
+  server.registry.set("peer-stable", result.user.user_id);
+  const lookups = (name) =>
+    server.calls.filter((call) => call.path === `/endpoints/${name}`).length;
+
+  // Warm both lookups through the real path so the cache holds one entry each.
+  assert.equal((await service.resolveUid("peer-owned")).cached, false);
+  assert.equal((await service.resolveUid("peer-stable")).cached, false);
+  assert.equal(lookups("peer-owned"), 1);
+  assert.equal(lookups("peer-stable"), 1);
+
+  const before = server.calls.length;
+  await service.applyAccountChange({ source: "peer-owned", event: "signed_in" });
+  // The hint itself must not read the auth service: no `/auth/me`, no
+  // `/endpoints`, no re-registration.
+  assert.equal(server.calls.length, before);
+  assert.equal(server.calls.filter((call) => call.path === "/auth/me").length, 0);
+
+  // Only the sender's entry was dropped; another endpoint keeps its cached uid.
+  const other = await service.resolveUid("peer-stable");
+  assert.equal(other.cached, true);
+  assert.equal(lookups("peer-stable"), 1);
+
+  // The next lookup is the one that re-reads the sender, and only once.
+  const resolved = await service.resolveUid("peer-owned");
+  assert.equal(resolved.uid, result.user.user_id);
+  assert.equal(resolved.cached, false);
+  assert.equal(lookups("peer-owned"), 2);
+  assert.equal((await service.resolveUid("peer-owned")).cached, true);
+
+  await service.applyAccountChange({ source: "peer-owned", event: "signed_out" });
+  const after = await service.resolveUid("peer-owned");
+  assert.equal(after.cached, false);
+  assert.equal(after.uid, result.user.user_id);
+  assert.equal(lookups("peer-owned"), 3);
+});
+
+test("clearing the permission cache re-queries the auth service without signing out", async () => {
+  const { service, store, server, result } = await loggedInService();
+  server.registry.set("peer-owned", result.user.user_id);
+  const lookupCalls = () =>
+    server.calls.filter(
+      (call) => call.path === "/endpoints/peer-owned" && call.method === "GET"
+    ).length;
+
+  assert.equal((await service.resolveUid("peer-owned")).cached, false);
+  assert.equal(lookupCalls(), 1);
+  assert.equal((await service.resolveUid("peer-owned")).cached, true);
+  assert.equal(lookupCalls(), 1);
+
+  const cleared = await service.clearPermissionCache();
+  assert.equal(cleared.cleared, 2); // local endpoint + peer-owned
+  assert.equal(cleared.cache.entries, 0);
+  assert.equal(cleared.cache.updatedAt, null);
+  assert.equal(cleared.signedIn, true);
+  assert.equal(store.data.has("uid-cache"), false);
+
+  const after = await service.resolveUid("peer-owned");
+  assert.equal(after.cached, false);
+  assert.equal(after.uid, result.user.user_id);
+  assert.equal(lookupCalls(), 2);
 });

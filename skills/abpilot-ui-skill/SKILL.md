@@ -6,13 +6,18 @@ description: 创建 ABPilot UI skill app（React + Tailwind CSS）。Use when �
 # ABPilot UI Skill
 
 `abpilot ui` 会扫描 skills 目录，把带 `app/` 的 skill 加载为界面入口。
+标题栏的在线账户头像和 endpoint 弹窗由宿主管理；skill iframe 无需另开连接来登记在线状态。
 ABPilot UI 是「左侧入口 + 右侧 iframe + 可选 AI 对话」的宿主：
 
-桌面工作区管理器在每次实际启动（含自动恢复/重启）前执行 `npm i`，成功后固定执行
-`npm run daemon`。缺失的 package.json、`abpilot: "latest"` 依赖及 `daemon: "abpilot ui"`
+桌面端由托盘菜单打开独立的首次引导、工作区初始化和日志窗口，没有综合管理界面。
+每次实际启动（含自动恢复/重启）前执行 `npm i`；缺少 UI 或登录 skill 时，再执行
+`npx -y skills add abpilot-cc/skills --skill abpilot-ui-skill abpilot-login-skill --agent '*' --yes`。
+任一安装失败都不会启动工作区，成功后固定执行 `npm run daemon`。
+缺失的 package.json、`abpilot: "latest"` 依赖及 `daemon: "abpilot ui"`
 脚本会自动补齐；已有脚本和依赖版本保持不变。工作区脚本必须遵守桌面分配的
 `PORT` / `ABPILOT_PORT`，不要依赖可配置的默认启动命令。安装可能执行 npm
-生命周期脚本，用户应只添加可信目录；安装与服务输出可在桌面启动日志查看。
+生命周期脚本，用户应只添加可信目录；安装与服务输出可在桌面独立启动日志窗口查看，
+该窗口按服务复用并自动刷新，关闭窗口不会停止工作区。
 
 宿主 AI 对话在运行时接收的新消息会进入 OpenCode 服务端队列，当前回合结束后按顺序执行；未投递的消息可在输入框上方删除。输入框有文字或附件时显示发送按钮，运行中且输入框为空时显示停止按钮。切换会话或重连会恢复服务端队列，skill 无需自行维护。
 
@@ -26,10 +31,13 @@ ABPilot 的规则与早期版本不完全相同，尤其是：
 - **不要自己拼接外部前缀**。daemon 会在转发前剥离外部前缀，浏览器侧只需要相对 URL。
 - **节点自动发现仅使用局域网 mDNS**；跨网络使用完整 EndpointId 或 `abpilot://open/...` 工作区链接，不提供种子发现配置。
 - **外部工作区深链需用户确认**：桌面端与移动端接收 `abpilot://open/...` 时，先展示与官网一致的安全警告、endpoint、工作区和完整链接；确认后才启动本地服务或打开目标，移动端也在确认后才保存工作区。剪贴板启动入口走同一个确认流程。不要依赖深链自动打开，也不要将分享链接视为身份验证或访问授权。
+- **桌面端复制分享链接**：托盘 `Copy Deep Link` 复制 `https://abpilot.cc/s/<endpointId>/<workhash>/`，使用完整 endpoint ID 和 16 位 workdir hash；接收端仍支持 `abpilot://open/...`，分享链接不改变外部访问权限。
+- **桌面端深链确认窗口**：使用独立 Window，沿用 Welcome 的柔和渐变与卡片风格，分区显示安全警告、endpoint、工作区 hash 和完整链接；链接仅作文本展示。取消、Escape、关闭窗口均拒绝，只有明确点击 Open workspace 才可连接或启动服务，IPC 仅限当前本地确认窗口及当前请求。
+- **桌面浏览器登录**：Desktop 自有独立邮箱验证码窗口和系统凭据存储，CLI 只镜像公开 profile。经本机网关访问时，宿主与登录拦截页可调用该网关 origin 的 `GET auth/session` / `POST auth/login`（POST 带同 origin 的 Origin 与 `X-ABPilot-Client: cli-ui`），轮询完成后重载原工作区 URL；关闭窗口即取消。它们是网关自身接口，不是工作区 API，不拼接 endpoint/workdir 前缀，不调用远端桌面登录、不跨 origin 扫描端口、不传 JWT，也不放宽外部权限。iframe 优先使用宿主 bridge；移动端仍走 `ABPILOT.login()`。
 - **iframe 根地址是 `/<name>/iframe/`，不是 `/<name>/`**。
 - **主 URL 与内部 iframe 地址必须分离**：侧栏主入口注册 `app.reg({ url: "/" })`，不要注册 `"/iframe/"`。宿主主 URL 使用 `#/<name 去掉末尾 -skill>/`，不包含 `-skill` 后缀或 `/iframe/`；例如 `abpilot-rebot-skill` → `#/abpilot-rebot/`、`abpilot-scheduler-skill` → `#/abpilot-scheduler/`。子页面、查询参数和 hash 保留，旧主链接由宿主自动规范化。
 - **不要为了精简主 URL 重命名 skill 或修改 API / 存储命名空间**：`package.json.name`、`ctx.name`、`ctx.mountPath`、内部 iframe、API、外部权限路径和共享存储仍使用完整 skill 名。纯静态 app 的默认入口同样遵守主 URL 规则。
-- **外部访问默认关闭**，并且由宿主策略控制，skill 只能收窄自己的暴露面。
+- **外部访问默认关闭**，并且由宿主统一判断；skill 不自行做权限处理。
 
 ## 技术栈规则（必须）
 
@@ -37,10 +45,36 @@ ABPilot 的规则与早期版本不完全相同，尤其是：
 
 登录扩展可注册 `ctx.external.permissions(async ({endpointId,skillApp}) => result)`，
 返回 `{uid,roles,permission:"none"|"read"|"write",admin:boolean}`。宿主以此作为最终
-权限判断，不允许旧 authorizer 或外部开关绕过拒绝；异常/超时拒绝。
+权限判断，不允许旧 authorizer 或外部开关绕过拒绝；异常/超时拒绝。外部访问统一走
+这套 `checkPermissions`：同账号调用者是工作区 admin，可以看到并访问全部 skill。
+skill 不要再自行添加 host-only/本地接口守卫（例如一律拒绝带 `x-abpilot-*` 头的
+请求），否则会挡住同账号设备并绕过统一的权限判断。
 `ctx.external.permission(endpointId,skillApp)` 可在服务端查询同一结果，
 `ctx.external.skills()` 列出已发现的 app。宿主也提供仅本机可用的
 `GET /api/permissions?endpointId=...&skillApp=...`。
+
+宿主在调用 `checkPermissions` 前会验证调用方身份：`x-abpilot-identity` 是 account
+service 为本 endpoint 签发的短期 Ed25519 断言，网关会剥离客户端自带的副本并注入内嵌
+宿主的 token。宿主离线验签（JWKS 或 `ABPILOT_IDENTITY_PUBLIC_KEY`），要求断言里的
+`ep` 等于传输层认证的 `x-abpilot-endpoint-id`，通过后把 `sub` 作为 uid；没有有效断言
+才回退到 endpoint→uid 注册表。skill 不直接解析这个头，只消费 `checkPermissions` 的
+`uid`/角色结果。
+
+**统一权限规则（必须）**：任何权限判断都走宿主的 `checkPermissions`，skill 不要
+自己再写一套准入逻辑。具体地：
+
+- 不要在路由或中间件里根据 `x-abpilot-endpoint-id`、`x-abpilot-daemon`、
+  `x-abpilot-owner` 等请求头自行放行/拒绝，也不要把 skill 标记成“仅本机”
+  （例如用 `403 local_only` 拦下所有带外部头的请求）。这些判断会挡住同账号设备，
+  并绕过宿主统一的权限结论。
+- 面向 AI 的接口（`/api/ai/**`）与 UI 接口使用同一规则：宿主以“当前 endpoint”
+  作为调用者调用 `checkPermissions`，不再为 AI 路由单独保留 local-only 例外。
+  因此同账号 admin 可以访问 `/api/ai/**`，无权限调用者同样被拒绝。
+- 宿主已在请求进入 skill 前完成准入；skill 只需在需要资源级授权（例如文件共享的
+  单资源 ACL）时调用 `ctx.external.permission`，不要重复做账号/角色准入。
+- 唯一保留的本机约束是 login skill 的安全边界：账号写入（登出、删除 endpoint、
+  触发验证邮件）和权限管理仍需 host-only 校验。账号凭证类 skill 不再自行做
+  local-only 检查，统一由 `checkPermissions` 决定准入。
 
 Account skill 提供每工作区/所有者隔离的角色、email 邀请和多角色关联；当前登录
 所有者在所有工作区自动是 admin。anonymous 必须已登录，默认无权限。
@@ -50,8 +84,8 @@ Account skill 提供每工作区/所有者隔离的角色、email 邀请和多�
 不要用 GET 执行写入、调用 AI 或运行命令。无权限 app 会从菜单隐藏。
 宿主在每次请求/建连时检查，不追溯已打开的流。Account skill 的角色/用户授权/邀请
 管理允许同账号远端设备访问，每次强制重新验证 endpoint 所属 UID，不能仅信任
-admin/owner 标记；其他账号的受邀 admin 仍不可修改权限。账号凭证和宿主外部策略
-的变更仍须显式做 local-only 检查。
+admin/owner 标记；其他账号的受邀 admin 仍不可修改权限。账号写入和权限管理是
+login 保留的 host-only 安全边界。
 
 文件共享等资源型 skill 应在服务端查询上述宿主权限，并与资源自身的
 `none/read/write` 上限取交集。不能把同账号、admin/owner 标记、分享链接或可伪造的
@@ -197,8 +231,8 @@ export default function init(app, ctx) {
   数据是最近已上报快照，不是生成中实时估算。缺失测量为 `null`；
   分页读取不完整时 compactions 为 `null`。必须传真实 sessionID，不可用
   活跃标签页冒充当前工具所属会话；非本工作区会话拒绝访问。只返回用量和
-  标题，不返回对话正文或凭据。涉及会话日志的 HTTP 接口保持 local-only，
-  并将会话累计成本与单次访问成本分开，不能重复相加。
+  标题，不返回对话正文或凭据。涉及会话日志的 HTTP 接口由宿主
+  `checkPermissions` 准入，并将会话累计成本与单次访问成本分开，不能重复相加。
   `agent` 优先取会话当前选择，缺失时取回退点之前最近助手消息的 agent；
   未知为 `null`。日志应保存访问时的 agent 快照，不得将当前 agent 回填到历史日志。
   模型提供器由宿主 AI 面板模型选择旁的 **Manage model providers** 图标管理；密钥、OAuth 和账号切换交给
@@ -210,6 +244,16 @@ export default function init(app, ctx) {
   `window.parent.postMessage({ type: "abpilot:ai:focus", sessionID }, location.origin)`。
   宿主仅接受当前 iframe 的同源消息并展开 AI 面板；不要仅凭后端返回成功就提示对话已打开。
 - `ctx.gateway`：把 loopback 网关能力暴露给 skill 服务端。
+- `ctx.notifications`：宿主共享的有界领域事件通道（本机 UI、所有 skill、同账号
+  endpoint 共用）。`subscribe(type, handler)` 返回取消函数，`type="*"` 订阅全部；
+  `await publish(type, payload)` 或 `publish({type,payload})`，在本机订阅者执行后
+  resolve（受宿主超时限制，不会 reject）；`recent(limit)` 只用于本机诊断。
+  事件形如 `{id,type,source,local,at,payload}`：`source` 是 daemon 注入的可信
+  endpoint id，`local:false` 表示由对端送达。`payload` 只是提示（JSON，<16KB），
+  接收方必须重新读取账号/权限等权威状态，不能直接信任其中的 uid 或权限。
+- 声明 `abpilot.auth` 的账号 provider 可选用服务端 `ctx.desktopAccount`：`available()`、
+  `session()`（资料和会话代次）及 `request()`（受限的账号操作）。不要把它直接转发给
+  浏览器；客户端登录优先使用当前设备的原生 `ABPILOT.login()`。
 - `ctx.external`：当前 skill 的外部访问状态与策略。
 - `ctx.store`：ABPilot UI 的共享本地存储，按 skill 名隔离（见「本地存储」）。
 - `ctx.db`：宿主管理的共享 SurrealDB 服务端能力，提供
@@ -227,10 +271,9 @@ export default function init(app, ctx) {
 - `ctx.manifest`：工作区标题文档（等同 `app.manifest`，见下文）。
 
 工作区通过网关打开时，即使浏览器地址是 `127.0.0.1`，请求仍携带外部身份。
-对于明确支持同账号远程管理的非凭据类 skill（例如 Robots、Scheduler），UI API 可接受
-本机请求或宿主设置的 `req.abpilotOwner === true`；不可从客户端 header 推断
-owner。未验证的外部调用仍拒绝，AI 专用接口和宿主 local-only API 不因此放开，
-账号及凭据类 skill 的写接口仍须仅限本机。
+外部准入统一由宿主 `checkPermissions` 决定；skill 不应从客户端 header 推断
+owner，也不应自行放行或拒绝同账号设备。未获授权的调用仍被宿主拒绝，AI 专用
+接口与 UI 接口遵循同一规则。
 
 `app.reg` 规则：
 
@@ -302,11 +345,17 @@ export default async function init(app, ctx) {
 - `ctx.store` 是异步 API，`init` 需要 `async` 时记得 `await`。
 - 不同 skill 的 key 互不可见；不要用 `ctx.store` 存宿主或其他 skill 的配置。
 - 只有确实需要跨重启保留的数据才写入；高频变化的内存状态放进程内。
+- Chrome 等外部程序必须自管的原生 Profile 目录不属于 skill 元数据存储：
+  `abpilot-chrome-skill` 将其放在 `~/.abpilot/chrome/workspaces/<workhash>/profiles/<id>/`，
+  绝不放入工程目录。Profile 名称/ID 等元数据仍仅用 `ctx.store`，不得另建 JSON
+  索引或私有数据库；禁止复用日常 Chrome 默认 Profile，浏览器控制和登录态管理
+  API 的准入由宿主 `checkPermissions` 决定，skill 不再自行判定本机或远端。
 - AI 访问审计也使用 `ctx.store` 并按工作区隔离，不得另建日志数据库。
   通过显式 POST 记录带工具、对话 ID、原因和 tags 的 AI 操作，普通 GET / UI
   读取不得写日志。Context、压缩次数和成本标明宿主快照或调用方上报，未知值为 `null`，
-  不得伪造或把会话累计成本重复求和。含对话正文的日志查询、分析和清除须
-  保持 local-only；清除必须明确确认，界面应提供搜索和预览。
+  不得伪造或把会话累计成本重复求和。含对话正文的日志查询、分析和清除同样由
+  宿主 `checkPermissions` 准入，skill 不额外限制本机；清除必须明确确认，
+  界面应提供搜索和预览。
   日志保留期应明确展示；Knowledge 默认 7 天，设置存入共享数据库，
   启动/定时/写入时清理过期记录。GET 只过滤过期项，不执行清理写入；
   缩短保留时间前提示永久删除的后果。
@@ -554,6 +603,28 @@ await ctx.gateway.unpinPeer(endpointId); // 释放 pin
 各工作区自己的 `/manifest.json` 里，可用 `ctx.gateway.fetch("/<endpoint>/<workdir>/manifest.json")`
 读取。宿主会在启动时清理上一轮遗留的 pin。
 
+### 通知
+
+`ctx.notifications` 提供宿主级的有界事件通道，用于「账号变化」这类跨进程、跨
+endpoint 的提示。调用方身份以 `x-abpilot-identity` 断言为主，通知只是尽力而为的
+补充，不再承担权限刷新：
+
+```js
+export default function init(app, ctx) {
+  const stop = ctx.notifications.subscribe("account", (message) => {
+    // message.source 是 daemon 注入的可信 endpoint；message.local=false 表示对端送达
+    void refreshAuthoritativeState(); // 不要信任 payload 里的 uid/权限
+  });
+  await ctx.notifications.publish("account", { event: "signed_in" });
+  // stop() 取消订阅
+}
+```
+
+`publish` 只在本机订阅者执行后 resolve（受宿主超时限制，不会 reject）；`recent()`
+仅用于本机诊断。payload 是 JSON 且小于 16 KB，只是提示，必须重新读取账号/权限。
+跨 endpoint 发送时由 skill 自己通过 `ctx.gateway.fetch` 调用对端的
+`/<endpoint>/<workhash>/api/notifications`，对端宿主只接受同账号 owner 的调用。
+
 ## 4. 界面规则
 
 skill 页面位于 ABPilot 的右侧 iframe，移动端 WebView 中则可能直接占满内容区。布局和样式使用 Tailwind utility；不要新增组件级 CSS 文件或内联 `style`，除非是 Tailwind 无法表达的安全区、第三方样式适配等少数情况。
@@ -729,6 +800,37 @@ textarea {
 - 不要用超小字号（建议正文 ≥ 14px，辅助信息 ≥ 12px）。
 - 列表项之间留出足够间距，避免误触。
 
+### 下拉框箭头位置（必须）
+
+- 所有单选下拉框统一使用原生 `<select>` + 自绘箭头，保留原生键盘操作和移动端选择器；不要为了箭头重写成自制菜单。
+- `<select>` 使用 `appearance-none`（必要时补 `-webkit-appearance: none`）隐藏系统箭头，避免各浏览器默认三角贴住右边框或出现双箭头。**仅增加 padding 不能可靠移动系统箭头。**
+- 外层使用 `relative min-w-0`，且只包裹控件，不包含标签、提示或错误文本。箭头相对此容器 `absolute right-3 top-1/2 -translate-y-1/2`，保证距右边框 **12px**、始终垂直居中；不要靠空格、字符 `▼`、固定 `top` 像素或外层整行高度定位。
+- 箭头大小统一 **16 × 16px**，设 `pointer-events-none`、`aria-hidden="true"`；`select` 使用 `w-full min-w-0 pl-3 pr-10`，为文本与箭头预留独立空间，长选项不得覆盖箭头。控件高度至少 44px，字号至少 16px。
+- 提取为共享 Select 组件供各页面复用；亮/暗主题、禁用和 focus 状态都要清晰可见。不要将这套单箭头样式用于 `multiple` 或多行 `size` 列表。
+
+```jsx
+<label className="grid min-w-0 gap-2">
+  <span>Visibility</span>
+  <div className="relative min-w-0">
+    <select
+      className="min-h-11 w-full min-w-0 appearance-none rounded-lg border border-slate-300 bg-white py-2 pl-3 pr-10 text-base text-slate-900 focus-visible:outline-2 focus-visible:outline-blue-500 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+    >
+      <option value="private">Private</option>
+      <option value="public">Public</option>
+    </select>
+    <svg
+      className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500 dark:text-slate-400"
+      viewBox="0 0 16 16" fill="none" stroke="currentColor"
+      strokeWidth="1.5" aria-hidden="true" focusable="false"
+    >
+      <path d="m4 6 4 4 4-4" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  </div>
+</label>
+```
+
+验收时检查桌面浏览器和移动端 WebView，在 390px 宽度、长选项、亮/暗主题及禁用状态下，箭头都应居中、距右边框 12px、不与文本重叠；点击箭头区域仍应打开原生选择器。
+
 ### 响应式断点
 
 ```css
@@ -805,7 +907,9 @@ textarea {
 - 外部访问总开关默认关闭：UI 不发布 daemon 路由，外部请求也会被拒绝。
 - 开启后默认只放行 `chat` / `gateway`；`skills` 是 opt-in，必须在策略里显式设为
   `true` 才会对外暴露 skill 应用（账号、凭据类接口不应默认对外）。
-- skill 默认 enabled；设置 `abpilot.external.enabled: false` 可让该 skill 对外部不可见。
+- skill 默认 enabled；外部访问统一由宿主的 `checkPermissions`（权限 provider 或常规
+  外部策略）判断，同账号调用者作为工作区 admin 可看到并使用全部 skill。skill 不要
+  再单独添加 host-only/本地接口守卫。
 - 策略路径在匹配前会解码、折叠斜杠、拒绝 `..` 段并转为小写，所以 `/OPENCODE`
   或 `/%6fpenode` 不能绕过 `/opencode` 的 allow/deny 规则。
 - 外部用户只能看到启用的 skill，不能修改外部策略。
@@ -844,6 +948,8 @@ export default async function init(app, ctx) {
 
 规则：
 
+- 安装登录权限 provider 时，准入完全由 `checkPermissions` 决定，本节
+  `external` 的 `enabled` / `allow` / `deny` 只作为未安装 provider 时的旧默认策略使用。
 - skill 的 `enabled` 只控制该 skill 是否对外部可见，**不会**打开全局外部总开关；总开关仍由 UI 所有者控制。
 - `allow` / `deny` 是**完整站点路径**，从 `/` 开始，不是相对 `app/` 的路径。
 - 非空 `allow` 是白名单：只允许列出的前缀；`/my-skill/iframe` 会匹配 `/my-skill/iframe/...`。
@@ -868,10 +974,13 @@ ctx.external.authorize(async ({ endpointId, path, method }) => {
   return endpointId === allowedEndpoint;
 });
 
-// 登录扩展：接管未被任何 authorizer 接受的外部门面导航
+// 登录扩展：接管被拒绝的外部门面导航（未登录 / 已登录无权限）
 ctx.external.gate((req, res) => {
   res.setHeader("Cache-Control", "no-store");
-  res.status(200).type("html").send(signInPage);
+  // 宿主已附加权限 provider 的决定：uid 为空 = 未登录，非空 = 已登录
+  res.status(200).type("html").send(
+    req.abpilotPermission?.uid ? noPermissionPage : signInPage
+  );
   return true; // 已响应；返回 false 时宿主回落到 403
 });
 ```
@@ -888,19 +997,30 @@ ctx.external.gate((req, res) => {
   等）——这些接口在通过守卫后会再次拒绝外部请求。
 - 抛错或超时按拒绝处理；每个外部请求都会调用，判定时要使用本地缓存，避免每次
   访问远端接口。
-- 账号/凭据类 skill 的写操作（登录、登出、刷新、增删 endpoint、改配置）必须再加
-  一层本地校验（例如检查 `x-abpilot-endpoint-id` 头）。authorizer 接受同账号调用者
-  只代表可以读，不能让远端注销宿主、删除 endpoint 或触发验证码邮件。
+- login skill 的账号写入（登录、登出、刷新、增删 endpoint、触发验证邮件）和权限
+  管理仍须 host-only 校验（例如检查 `x-abpilot-endpoint-id` 头）；authorizer 接受
+  同账号调用者只代表可以访问工作区，不能让远端注销宿主或删除 endpoint。其他
+  账号/凭据类 skill 不再自行加本地校验，统一由 `checkPermissions` 准入。
 
-`ctx.external.gate` 用于「登录扩展给未登录设备出登录页」这类场景：
+`ctx.external.gate` 用于「登录扩展接管被拒绝的外部导航」的三种状态：
 
-- 只在外部导航（`Accept: text/html` 的 `GET`/`HEAD`）且调用者既没有被 authorizer
-  接受、也没有被路径策略放行时调用；其他请求收到 `401 sign_in_required`。
+- **未登录**（没有 `req.abpilotPermission.uid`）：显示登录页，页面里放 **Sign in**
+  按钮，点击后再调用 `ABPILOT.login()` 让宿主 App 弹出登录；**不要在加载时自动
+  弹**。登录后设备 endpoint 注册到该账号，authorizer 在下一次加载时放行。页面应在
+  登录后重试同一 URL（宿主对未知 endpoint 有短暂负缓存）。
+- **已登录无权限**（`uid` 非空但权限 provider 返回 `none`）：显示无权限页，说明当前
+  账号，提供重试/换账号，但不要再次自动登录，否则已登录用户会被困在登录循环。
+- **已登录有权限**：正常放行工作区，gate 不会被调用。权限 provider 在工作区 shell
+  （`skillApp` 为空）上也要返回调用者的最佳授权，否则无授权的已登录账号会看到
+  无权限页而不是空工作区。
+
+其余 gate 约定：
+
+- 只在外部导航（`Accept: text/html` 的 `GET`/`HEAD`）且调用者被拒绝时调用；未登录
+  的非导航请求收到 `401 sign_in_required`，已登录无权限的收到 `403
+  permission_denied`。
 - 直接在**请求的路径**上响应，不要重定向：daemon 会在转发前剥掉
   `/<endpoint>/<workdir>` 前缀，绝对路径的 `Location` 会丢掉工作区前缀。
-- 页面里调用 `ABPILOT.login()` 让宿主 App 弹出登录；登录后设备 endpoint 注册到
-  该账号，authorizer 在下一次加载时放行。页面应在登录后重试同一 URL（宿主对未知
-  endpoint 有短暂负缓存）。
 - 没有注册 gate 时宿主保持原来的 403 页面；gate 抛错或返回 `false` 时同样回落。
 - gate 不改变外部策略，也不放行 `/api/*`：账号接口仍然只允许本机和 authorizer
   接受的调用者。
@@ -1258,6 +1378,7 @@ abpilot ui
 - [ ] 没有自绘应用标题栏。
 - [ ] 宽度自适应，无固定 `max-width`，无整页横向滚动。
 - [ ] 移动端：`viewport-fit=cover`、`min-h-dvh`、安全区、44px 点击区域、16px 表单字号。
+- [ ] 单选下拉框隐藏系统箭头，统一使用右侧 12px、垂直居中的 16px 自绘箭头；文本预留 `pr-10`，无贴边、双箭头或文本重叠，点击箭头仍能打开选择器。
 - [ ] 支持 ABPilot 内运行：能识别 `Abpilot/` UA 或 `window.ABPILOT`，新窗口通过 `ABPILOT.open()` 打开并在桌面环境降级。
 - [ ] 需要 App 登录信息时用 `ABPILOT.getLoginUser()` / `ABPILOT.login()` 并监听 `abpilot:user`；页面拿不到 token，桌面环境降级为未登录。
 - [ ] 需要横屏时在 `/manifest.json` 声明 `orientation: "landscape"`，并确认页面在横屏下不裁切、可滚动；不需要时不要声明。
@@ -1277,7 +1398,32 @@ bridge when the frame does not have one. A missing method or `"failed"`
 result means the page should keep its current view. Never put a ticket in
 page state or construct the external app URL yourself.
 
-The game reads the Addressables `app.json`. Optional HybridCLR hot DLLs use
+The desktop Mono player reads the Addressables `app.json`. Optional managed DLLs use
 `hotUpdate.assemblies` in dependency order; publish signed DLL TextAssets as
 described in `abp-unity/packages/abp.launch/README.md`. The native launcher,
 not the workspace page, owns conflict recovery and the per-workspace wasm DB.
+# Unity Preview display controls
+
+Preview content must match the selected Player Profile's target (`macos` or
+`windows`), architecture (`arm64`/`universal` on macOS, `x64` on Windows),
+publisher and configuration. A universal Player is not compatible with an
+ARM64-only Profile merely because it can run on ARM64. Desktop release CI
+builds its Preview from the same commit with an explicit publisher key; never
+substitute a different Profile. Preview is desktop Mono only; mobile and IL2CPP
+are unsupported. DLL changes require a process restart, not an in-process swap. Build/CI details
+belong in maintainer documentation, not the release-facing desktop skill.
+
+For development Unity Player automation, use `playerctl.mjs rpc <run-id>
+--method display.get` to inspect the actual rendering size and safe area.
+`display.set` accepts paired integer `width`/`height` (64–8192 actual Unity
+window pixels), optional `pixelRatio` (0.25–4, default 1), and optional
+`insets: {top, right, bottom, left}` in top-left simulated display pixels.
+`IUiDisplay` dimensions equal window dimensions × pixelRatio (rounded);
+390×844 at ratio 3 simulates 1170×2532. This does not override OS DPI or
+increase screenshot/render-buffer resolution. Hit coordinates stay in actual
+window pixels. Responses include actual `width`/`height` plus `pixelRatio`
+and simulated `displayWidth`/`displayHeight`.
+All four insets are required, nonnegative, and must leave a nonempty area.
+`insets: null` restores the platform display provider. This reuses
+`AbpUi.IUiDisplay.Instance`; direct `Screen.safeArea` readers are not overridden.
+Window resizing is standalone-only. Production Players omit these controls.

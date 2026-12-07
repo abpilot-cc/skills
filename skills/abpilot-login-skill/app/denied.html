@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <title>No permission · ABPilot</title>
+    <style>
+      * { box-sizing: border-box; }
+      html, body { height: 100%; margin: 0; }
+      body {
+        display: flex; align-items: center; justify-content: center;
+        padding: calc(env(safe-area-inset-top) + 24px) calc(env(safe-area-inset-right) + 24px)
+          calc(env(safe-area-inset-bottom) + 24px) calc(env(safe-area-inset-left) + 24px);
+        background: #f8fafc; color: #0f172a;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+        -webkit-text-size-adjust: 100%;
+      }
+      main { width: 100%; max-width: 24rem; text-align: center; }
+      .mark {
+        margin: 0 0 0.75rem; font-size: 0.72rem; font-weight: 600;
+        letter-spacing: 0.12em; text-transform: uppercase; color: #64748b;
+      }
+      h1 { margin: 0 0 0.6rem; font-size: 1.15rem; line-height: 1.35; }
+      p.body { margin: 0 0 1.4rem; font-size: 0.9rem; line-height: 1.55; color: #475569; }
+      p.who {
+        margin: 0 0 1.4rem; padding: 0.6rem 0.75rem; border-radius: 0.6rem;
+        background: #e2e8f0; font-size: 0.85rem; color: #334155; overflow-wrap: anywhere;
+      }
+      p.who[hidden] { display: none; }
+      button {
+        width: 100%; min-height: 44px; padding: 0 1rem; border: 0; border-radius: 0.65rem;
+        background: #0284c7; color: #fff; font: inherit; font-size: 0.95rem; font-weight: 600;
+        cursor: pointer;
+      }
+      button:active { background: #0369a1; }
+      button.secondary { margin-top: 0.6rem; background: transparent; color: #0369a1; }
+      button[hidden] { display: none; }
+      @media (prefers-color-scheme: dark) {
+        body { background: #020617; color: #e2e8f0; }
+        .mark, p.body { color: #94a3b8; }
+        p.who { background: #1e293b; color: #cbd5e1; }
+        button { background: #0ea5e9; color: #082f49; }
+        button.secondary { background: transparent; color: #7dd3fc; }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <p class="mark">ABPilot</p>
+      <h1>No permission to open this workspace</h1>
+      <p class="body">
+        This device is signed in, but the workspace owner has not granted its
+        account access here. Ask the owner for a role, or switch to the account
+        that owns the workspace.
+      </p>
+      <p class="who" id="who" hidden></p>
+      <button id="retry" type="button">Try again</button>
+      <button id="switch" class="secondary" type="button" hidden>Switch account</button>
+    </main>
+    <noscript>
+      <p class="body">Enable JavaScript, or open this workspace in the ABPilot app.</p>
+    </noscript>
+    <script>
+      (async function () {
+        var bridge = window.ABPILOT || null;
+        // Same loopback-only Desktop gateway the sign-in gate uses: the local
+        // session identifies this device, and signing in happens in the native
+        // window rather than a web form.
+        if (!bridge && ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname)) {
+          var authRoot = new URL("auth/", location.origin + "/");
+          var readSession = async function () {
+            var response = await fetch(new URL("session", authRoot), {
+              cache: "no-store", signal: AbortSignal.timeout(3000)
+            });
+            if (!response.ok || !(response.headers.get("content-type") || "").includes("application/json")) {
+              throw new Error("No desktop gateway");
+            }
+            var value = await response.json();
+            if (value.desktop !== true) throw new Error("No desktop gateway");
+            return value;
+          };
+          try {
+            var initial = await readSession();
+            bridge = {
+              user: initial.user,
+              getLoginUser: async function () { return (await readSession()).user; },
+              login: async function () {
+                var before = await readSession();
+                var response = await fetch(new URL("login", authRoot), {
+                  method: "POST",
+                  headers: { "X-ABPilot-Client": "cli-ui" },
+                  signal: AbortSignal.timeout(5000)
+                });
+                if (!response.ok) throw new Error("Cannot open desktop sign-in");
+                var deadline = Date.now() + 180000;
+                while (Date.now() < deadline) {
+                  await new Promise(function (resolve) { setTimeout(resolve, 750); });
+                  var current = await readSession();
+                  if (current.user && current.revision !== before.revision) return current.user;
+                  if (!current.open) return null;
+                }
+                return null;
+              }
+            };
+          } catch (err) {}
+        }
+
+        var who = document.getElementById("who");
+        var retry = document.getElementById("retry");
+        var swap = document.getElementById("switch");
+
+        function describe(user) {
+          var label = (user && (user.email || user.name)) || "";
+          if (!label) return;
+          who.textContent = "Signed in as " + label;
+          who.hidden = false;
+        }
+
+        function reload() { location.reload(); }
+        retry.onclick = reload;
+
+        var current = (bridge && bridge.user) || null;
+        if (!current && bridge && typeof bridge.getLoginUser === "function") {
+          try { current = await bridge.getLoginUser(); } catch (err) {}
+        }
+        describe(current);
+
+        // Switching accounts is an explicit choice: the page never opens a
+        // login prompt by itself, so a granted user who later lost a role does
+        // not get trapped in a sign-in loop.
+        if (bridge && typeof bridge.login === "function") {
+          swap.hidden = false;
+          swap.onclick = function () {
+            retry.disabled = true;
+            swap.disabled = true;
+            swap.textContent = "Signing in…";
+            Promise.resolve(bridge.login()).then(
+              function (user) {
+                if (user) reload();
+                else {
+                  retry.disabled = false;
+                  swap.disabled = false;
+                  swap.textContent = "Switch account";
+                }
+              },
+              function () {
+                retry.disabled = false;
+                swap.disabled = false;
+                swap.textContent = "Switch account";
+              }
+            );
+          };
+        }
+      })();
+    </script>
+  </body>
+</html>

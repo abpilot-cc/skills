@@ -1,7 +1,7 @@
 import { existsSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 
-import { ApiError, createAccountService } from "./service.js";
+import { ApiError, createAccountService, sessionKey } from "./service.js";
 import { createPermissions } from "./permissions.js";
 
 const MAX_BODY_BYTES = 64 * 1024;
@@ -119,7 +119,17 @@ export default async function init(app, ctx) {
       }
     : null;
 
+  let desktopAccount = ctx.desktopAccount?.available() ? ctx.desktopAccount : null;
+  if (desktopAccount) {
+    try { await desktopAccount.session(); }
+    catch (error) {
+      // An older Desktop has browser sign-in but no workspace account broker.
+      // Transient failures must not reactivate an old workspace credential.
+      if (error.status === 404) desktopAccount = null;
+    }
+  }
   const service = createAccountService({
+    desktopAccount,
     store,
     auth: app.auth,
     endpointId,
@@ -132,9 +142,25 @@ export default async function init(app, ctx) {
     workspace: realpathSync(ctx.cwd ?? ctx.appDir),
     account: service.permissionAccount,
     resolveUid: service.resolveUid,
+    verifyIdentity: service.verifyIdentity,
     invite: service.invite,
   });
   ctx.external?.permissions?.((input) => permissions.resolve(input));
+
+  // Account-change notifications are a best-effort legacy hint. A peer's uid is
+  // now established by the signed gateway identity assertion, so a missing
+  // notification cannot deny access; a local one just revalidates this
+  // endpoint's own session.
+  if (typeof ctx.notifications?.subscribe === "function") {
+    ctx.notifications.subscribe("account", async (message) => {
+      if (!message || message.type !== "account") return;
+      try {
+        await service.applyAccountChange({ source: message.source });
+      } catch {
+        // A notification is best effort; the next request revalidates anyway.
+      }
+    });
+  }
 
   // Workspace grants may be managed by another device of the owner account,
   // but never by an invited admin. Revalidate endpoint ownership for these
@@ -144,11 +170,11 @@ export default async function init(app, ctx) {
     try {
       const current = await service.permissionAccount();
       const caller = String(req.get("x-abpilot-endpoint-id") ?? "").trim();
-      if (current?.token && current.user?.user_id && caller &&
+      if (sessionKey(current) && current.user?.user_id && caller &&
           (!current.expiresAt || Date.parse(current.expiresAt) > Date.now())) {
         const { uid } = await service.resolveUid(caller, { force: true });
         const latest = await service.permissionAccount();
-        if (uid === current.user.user_id && latest?.token === current.token) return;
+        if (uid === current.user.user_id && sessionKey(latest) === sessionKey(current)) return;
       }
     } catch {
       // Unknown devices, unavailable auth service and invalid sessions deny.
@@ -177,7 +203,9 @@ export default async function init(app, ctx) {
     // Same-account endpoints (including this endpoint reached through the
     // loopback gateway) may use the whole workspace. Other peers stay subject
     // to the host's normal external policy.
-    ctx.external.authorize(({ endpointId: caller }) => service.authorize({ endpointId: caller }));
+    ctx.external.authorize(({ endpointId: caller, identity }) =>
+      service.authorize({ endpointId: caller, identity })
+    );
   }
 
   // A device that is not admitted yet gets this skill's sign-in screen instead
@@ -185,12 +213,39 @@ export default async function init(app, ctx) {
   // bridge (`ABPILOT.login`), which registers the caller's endpoint, so the
   // host's authorizer admits it on the next load. The gate answers on the
   // requested path: a redirect would drop the daemon's workspace prefix.
+  //
+  // The host marks an authenticated caller in `req.abpilotPermission`, so the
+  // gate can tell two very different states apart:
+  //   - no uid: this device is not signed in / not registered -> sign-in page
+  //   - uid but no grant: signed in with the wrong account or missing role ->
+  //     a no-permission page that does not keep prompting for sign-in.
   if (typeof ctx.external?.gate === "function") {
-    const gateFile = join(ctx.appDir, "gate.html");
-    ctx.external.gate((req, res) => {
-      if (!existsSync(gateFile)) return false;
+    const signInFile = join(ctx.appDir, "gate.html");
+    const deniedFile = join(ctx.appDir, "denied.html");
+    ctx.external.gate(async (req, res) => {
+      let authenticated = Boolean(req?.abpilotPermission?.uid);
+      // Older hosts do not attach the provider decision; resolve once so the
+      // page still reflects "signed in but not allowed" instead of looping the
+      // visitor through sign-in.
+      if (!authenticated && req?.abpilotPermission === undefined) {
+        const caller = String(req?.get?.("x-abpilot-endpoint-id") ?? "").trim();
+        if (caller) {
+          try {
+            const result = await permissions.resolve({
+              endpointId: caller,
+              skillApp: null,
+              path: String(req?.path ?? "/"),
+              method: String(req?.method ?? "GET").toUpperCase(),
+              identity: String(req?.get?.("x-abpilot-identity") ?? "").trim() || null,
+            });
+            authenticated = Boolean(result.uid);
+          } catch {}
+        }
+      }
+      const page = authenticated && existsSync(deniedFile) ? deniedFile : signInFile;
+      if (!existsSync(page)) return false;
       res.setHeader("Cache-Control", "no-store");
-      res.sendFile(gateFile);
+      res.sendFile(page);
       return true;
     });
   }
@@ -209,8 +264,24 @@ export default async function init(app, ctx) {
 
   app.get(
     "/api/state",
-    route(async () => service.state())
+    route(async (req) => ({ ...(await service.state()), localDesktopLogin: !!desktopAccount && isLocalRequest(req) }))
   );
+
+  // Direct loopback workspace pages aren't served by the browser gateway.
+  // Only those local clients may open *this* Desktop's login window.
+  if (desktopAccount) {
+    app.post("/api/login/desktop", route(async (req) => {
+      requireLocal(req);
+      requireJson(req);
+      await desktopAccount.request({ action: "login" });
+      return { ok: true };
+    }));
+    app.get("/api/login/desktop", route(async (req) => {
+      requireLocal(req);
+      const { user, ready, open } = await desktopAccount.session();
+      return { user, ready, open };
+    }));
+  }
 
   // Only the host or another verified device of the owner may manage grants.
   app.get("/api/permissions", route(async (req) => {
@@ -269,6 +340,18 @@ export default async function init(app, ctx) {
     route(async (req) => {
       requireLocal(req);
       return service.refresh();
+    })
+  );
+
+  // Maintenance for the permissions page: drop the endpoint -> uid cache so the
+  // next permission check re-reads the auth service. The owner may do this from
+  // any of the account's devices, like the grant edits above; it never signs out
+  // and never changes the granted roles themselves.
+  app.post(
+    "/api/cache/clear",
+    route(async (req) => {
+      await requirePermissionsManager(req);
+      return service.clearPermissionCache();
     })
   );
 

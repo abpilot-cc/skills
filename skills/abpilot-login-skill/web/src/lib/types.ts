@@ -5,6 +5,8 @@ export type AccountUser = {
 };
 
 export type AccountState = {
+  desktopManaged?: boolean;
+  localDesktopLogin?: boolean;
   /** Older workspace services may not report this; absent means default. */
   authServer?: {
     custom: boolean;

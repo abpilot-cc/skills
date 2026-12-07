@@ -7,18 +7,15 @@ import StatusBar from "../components/StatusBar";
 import PermissionsPage from "./PermissionsPage";
 import { api, errorMessage } from "../lib/api";
 import type {
-  AccountEndpoint,
   AccountState,
   EndpointDeleted,
-  EndpointList,
   WorkspaceList,
 } from "../lib/types";
 
-type TabID = "account" | "endpoints" | "workspaces" | "permissions";
+type TabID = "account" | "workspaces" | "permissions";
 
 const TABS: Array<{ id: TabID; label: string }> = [
   { id: "account", label: "Account" },
-  { id: "endpoints", label: "Endpoints" },
   { id: "workspaces", label: "Workspaces" },
   { id: "permissions", label: "Permissions" },
 ];
@@ -95,23 +92,24 @@ function Badge({
 
 export default function AccountPage({
   state,
+  devicePlatform,
   notice,
   onNotice,
   onReload,
+  onState,
 }: {
   state: AccountState;
+  devicePlatform?: string;
   notice: string | null;
   onNotice: (message: string | null) => void;
   onReload: () => Promise<void>;
+  onState: (next: AccountState) => void;
 }) {
   const navigate = useNavigate();
   const [tab, setTab] = useState<TabID>("account");
   const [busy, setBusy] = useState<string | null>(null);
-  const [endpoints, setEndpoints] = useState<AccountEndpoint[] | null>(null);
-  const [endpointError, setEndpointError] = useState<string | null>(null);
-  const [endpointsLoading, setEndpointsLoading] = useState(false);
-  const [endpointBusy, setEndpointBusy] = useState(false);
-  const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const [deviceBusy, setDeviceBusy] = useState(false);
+  const [confirmDeletion, setConfirmDeletion] = useState<string | null>(null);
   const [workspaces, setWorkspaces] = useState<WorkspaceList | null>(null);
   const [workspacesError, setWorkspacesError] = useState<string | null>(null);
   const [workspacesLoading, setWorkspacesLoading] = useState(false);
@@ -133,39 +131,6 @@ export default function AccountPage({
       setWorkspacesLoading(false);
     }
   }, [state.signedIn]);
-
-  const loadEndpoints = useCallback(async () => {
-    if (!state.signedIn) {
-      setEndpoints([]);
-      setEndpointError(null);
-      return;
-    }
-    setEndpointsLoading(true);
-    try {
-      const result = await api<EndpointList>("endpoints");
-      setEndpoints(result.endpoints);
-      setEndpointError(null);
-    } catch (err) {
-      setEndpointError(errorMessage(err));
-    } finally {
-      setEndpointsLoading(false);
-    }
-  }, [state.signedIn]);
-
-  // The endpoint list is only loaded for the tab that shows it.
-  useEffect(() => {
-    if (tab !== "endpoints") return;
-    void loadEndpoints();
-  }, [tab, loadEndpoints]);
-
-  // A failed list is usually a workspace service that just restarted; retry
-  // when the user comes back to the page instead of leaving a stale error.
-  useEffect(() => {
-    if (tab !== "endpoints" || !endpointError) return;
-    const onFocus = () => void loadEndpoints();
-    window.addEventListener("focus", onFocus);
-    return () => window.removeEventListener("focus", onFocus);
-  }, [tab, endpointError, loadEndpoints]);
 
   // Workspaces are fetched only for their tab: each refresh dials every device.
   useEffect(() => {
@@ -198,7 +163,7 @@ export default function AccountPage({
     try {
       await api("endpoints", { method: "POST" });
       await onReload();
-      await loadEndpoints();
+      await loadWorkspaces();
       onNotice("This endpoint is registered to your account.");
     } catch (err) {
       onNotice(errorMessage(err));
@@ -208,14 +173,25 @@ export default function AccountPage({
   }
 
   async function removeEndpoint(name: string) {
-    setEndpointBusy(true);
-    setConfirmDelete(null);
+    setDeviceBusy(true);
+    setConfirmDeletion(null);
     try {
       const result = await api<EndpointDeleted>(`endpoints/${encodeURIComponent(name)}`, {
         method: "DELETE",
       });
-      await onReload();
-      await loadEndpoints();
+      // The delete response already carries the account's new state, and the
+      // removed device is gone from this list. Apply both locally: confirming a
+      // delete must not re-read /api/state or re-dial every device through
+      // /api/workspaces just to make one row disappear.
+      onState(result);
+      setWorkspaces((current) =>
+        current
+          ? {
+              ...current,
+              devices: current.devices.filter((device) => device.endpoint !== result.removed),
+            }
+          : current
+      );
       onNotice(
         result.deleted
           ? result.local
@@ -224,9 +200,9 @@ export default function AccountPage({
           : "That endpoint was already gone."
       );
     } catch (err) {
-      setEndpointError(errorMessage(err));
+      setWorkspacesError(errorMessage(err));
     } finally {
-      setEndpointBusy(false);
+      setDeviceBusy(false);
     }
   }
 
@@ -251,7 +227,7 @@ export default function AccountPage({
           <div
             role="tablist"
             aria-label="Account sections"
-            className="grid w-full grid-cols-2 gap-1 rounded-xl border border-slate-200 bg-white p-1 sm:grid-cols-4 dark:border-slate-800 dark:bg-slate-900"
+            className="grid w-full grid-cols-3 gap-1 rounded-xl border border-slate-200 bg-white p-1 dark:border-slate-800 dark:bg-slate-900"
           >
             {TABS.map((item) => {
               const active = tab === item.id;
@@ -317,7 +293,7 @@ export default function AccountPage({
         ) : tab === "account" ? (
           <div role="tabpanel" id="panel-account" aria-labelledby="tab-account">
             <Card
-              title="Account"
+              title={devicePlatform && !state.localDesktopLogin ? "Workspace account" : "Account"}
               description={state.error ?? "The stored session is validated against the auth service."}
             >
               <div className="flex items-start gap-3">
@@ -347,22 +323,24 @@ export default function AccountPage({
                 >
                   {busy === "refresh" ? "Checking…" : "Refresh"}
                 </button>
-                <button
-                  type="button"
-                  onClick={() => void signOut()}
+                {devicePlatform && !state.localDesktopLogin ? (
+                  <p className="text-sm text-slate-500">Manage device sign-in in {devicePlatform === "desktop" ? "the ABPilot Desktop menu" : "the ABPilot app settings"}.</p>
+                ) : <button
+                   type="button"
+                   onClick={() => void signOut()}
                   disabled={busy !== null}
                   className="inline-flex min-h-11 items-center justify-center rounded-lg border border-rose-300 bg-white px-3 text-sm font-medium text-rose-700 transition-colors hover:bg-rose-50 disabled:opacity-60 dark:border-rose-900 dark:bg-slate-900 dark:text-rose-300 dark:hover:bg-rose-950"
                 >
                   {busy === "signout" ? "Signing out…" : "Sign out"}
-                </button>
+                </button>}
               </div>
             </Card>
           </div>
-        ) : tab === "endpoints" ? (
-          <div role="tabpanel" id="panel-endpoints" aria-labelledby="tab-endpoints">
+        ) : (
+          <div role="tabpanel" id="panel-workspaces" aria-labelledby="tab-workspaces">
             <Card
-              title="Your endpoints"
-              description="Devices and workspaces registered to this account. Removing an endpoint stops it from being recognized as you."
+              title="Your workspaces"
+              description="Workspaces live on each device. This list joins every endpoint registered to this account with the workspaces it advertises; a sleeping device shows as offline."
             >
               {!state.endpoint.registered && state.endpoint.local && (
                 <div className="mb-4 rounded-lg bg-amber-50 px-3 py-3 text-xs text-amber-900 dark:bg-amber-950 dark:text-amber-200">
@@ -382,100 +360,6 @@ export default function AccountPage({
                 </div>
               )}
 
-              {endpoints === null ? (
-                endpointError ? null : (
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Loading endpoints…
-                  </p>
-                )
-              ) : endpoints.length === 0 ? (
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  No other endpoints are registered to this account yet.
-                </p>
-              ) : (
-                <ul className="divide-y divide-slate-200 dark:divide-slate-800">
-                  {endpoints.map((item) => (
-                    <li
-                      key={item.endpoint}
-                      className="flex flex-col gap-2 py-3 first:pt-0 last:pb-0"
-                    >
-                      <div className="flex flex-wrap items-center gap-2">
-                        <code className="min-w-0 break-all rounded bg-slate-100 px-2 py-1 font-mono text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-                          {item.endpoint}
-                        </code>
-                        <CopyButton value={item.endpoint} />
-                        {item.current && <Badge tone="ok">This device</Badge>}
-                      </div>
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="text-xs text-slate-500 dark:text-slate-400">
-                          Added {formatDate(item.created_at)}
-                        </span>
-                        {confirmDelete === item.endpoint ? (
-                          <span className="flex flex-wrap items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => void removeEndpoint(item.endpoint)}
-                              disabled={endpointsLoading || endpointBusy}
-                              className="inline-flex min-h-11 items-center justify-center rounded-lg bg-rose-600 px-3 text-sm font-medium text-white transition-colors hover:bg-rose-700 disabled:opacity-60 dark:bg-rose-500 dark:text-slate-950 dark:hover:bg-rose-400"
-                            >
-                              {endpointBusy ? "Removing…" : "Confirm delete"}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDelete(null)}
-                              disabled={endpointBusy}
-                              className="inline-flex min-h-11 items-center justify-center rounded-lg border border-slate-300 bg-white px-3 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-                            >
-                              Cancel
-                            </button>
-                          </span>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDelete(item.endpoint)}
-                            disabled={endpointsLoading || endpointBusy}
-                            className="inline-flex min-h-11 items-center justify-center rounded-lg border border-rose-300 bg-white px-3 text-sm font-medium text-rose-700 transition-colors hover:bg-rose-50 disabled:opacity-60 dark:border-rose-900 dark:bg-slate-900 dark:text-rose-300 dark:hover:bg-rose-950"
-                          >
-                            Delete
-                          </button>
-                        )}
-                      </div>
-                      {confirmDelete === item.endpoint && (
-                        <p className="text-xs leading-relaxed text-rose-700 dark:text-rose-300">
-                          {item.current
-                            ? "This is the endpoint this workspace uses. Deleting it stops your other devices from opening this workspace until you register it again."
-                            : "That device will need to sign in again before it can be recognized as you."}
-                        </p>
-                      )}
-                    </li>
-                  ))}
-                </ul>
-              )}
-
-              {endpointError && (
-                <p role="alert" className="mt-3 text-xs text-rose-600 dark:text-rose-400">
-                  {endpointError}
-                </p>
-              )}
-
-              <div className="mt-3 flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => void loadEndpoints()}
-                  disabled={endpointsLoading || endpointBusy}
-                  className="inline-flex min-h-11 items-center justify-center rounded-lg border border-slate-300 bg-white px-3 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-                >
-                  {endpointsLoading ? "Refreshing…" : "Refresh list"}
-                </button>
-              </div>
-            </Card>
-          </div>
-        ) : (
-          <div role="tabpanel" id="panel-workspaces" aria-labelledby="tab-workspaces">
-            <Card
-              title="Your workspaces"
-              description="Workspaces live on each device. This list joins every endpoint registered to this account with the workspaces it advertises; a sleeping device shows as offline."
-            >
               {workspaces?.warning && (
                 <p className="mb-3 rounded-lg bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-900 dark:bg-amber-950 dark:text-amber-200">
                   {workspaces.warning}
@@ -515,11 +399,50 @@ export default function AccountPage({
                         <Badge tone={device.online ? "ok" : "muted"}>
                           {device.online ? "Online" : "Offline"}
                         </Badge>
+                        {(!device.current || state.endpoint.registered) && (
+                          confirmDeletion === device.endpoint ? (
+                            <span className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => void removeEndpoint(device.endpoint)}
+                                disabled={deviceBusy}
+                                className="inline-flex min-h-11 items-center justify-center rounded-lg bg-rose-600 px-3 text-sm font-medium text-white transition-colors hover:bg-rose-700 disabled:opacity-60 dark:bg-rose-500 dark:text-slate-950 dark:hover:bg-rose-400"
+                              >
+                                {deviceBusy ? "Removing…" : "Confirm delete"}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeletion(null)}
+                                disabled={deviceBusy}
+                                className="inline-flex min-h-11 items-center justify-center rounded-lg border border-slate-300 bg-white px-3 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                              >
+                                Cancel
+                              </button>
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeletion(device.endpoint)}
+                              disabled={deviceBusy}
+                              className="inline-flex min-h-11 items-center justify-center rounded-lg border border-rose-300 bg-white px-3 text-sm font-medium text-rose-700 transition-colors hover:bg-rose-50 disabled:opacity-60 dark:border-rose-900 dark:bg-slate-900 dark:text-rose-300 dark:hover:bg-rose-950"
+                            >
+                              Delete
+                            </button>
+                          )
+                        )}
                       </div>
 
                       {device.error && (
                         <p className="mt-2 text-xs leading-relaxed text-amber-700 dark:text-amber-300">
                           {device.error}
+                        </p>
+                      )}
+
+                      {confirmDeletion === device.endpoint && (
+                        <p className="mt-2 text-xs leading-relaxed text-rose-700 dark:text-rose-300">
+                          {device.current
+                            ? "This is the endpoint this workspace uses. Deleting it stops your other devices from opening this workspace until you register it again."
+                            : "That device will need to sign in again before it can be recognized as you."}
                         </p>
                       )}
 

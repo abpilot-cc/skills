@@ -93,6 +93,32 @@ test("the sign-in gate is registered and serves the gate page", async () => {
   assert.match(html, /window\.ABPILOT/);
   assert.match(html, /bridge\.login\(\)/);
   assert.match(html, /location\.reload\(\)/);
+  // A signed-out device gets an explicit button; the page must not open the
+  // native login sheet by itself.
+  assert.match(html, /function promptSignIn\(\)/);
+
+  // An authenticated caller without a grant is a different state: the host
+  // attaches its permission decision, and the gate serves the no-permission
+  // page instead of prompting for sign-in again.
+  let deniedPage = null;
+  const deniedRes = {
+    setHeader() {},
+    sendFile(path) {
+      deniedPage = path;
+    },
+  };
+  assert.equal(
+    await gate(
+      { path: "/", method: "GET", abpilotPermission: { uid: "guest", permission: "none" } },
+      deniedRes
+    ),
+    true
+  );
+  assert.equal(deniedPage, join(APP_DIR, "denied.html"));
+  const denied = await readFile(deniedPage, "utf8");
+  assert.match(denied, /No permission to open this workspace/);
+  assert.match(denied, /Switch account/);
+  assert.doesNotMatch(denied, /bridge\.getLoginUser\(\).*?signIn\(\)/s);
 });
 
 test("permission management rejects unverified remote admins", async () => {
@@ -104,7 +130,7 @@ test("permission management rejects unverified remote admins", async () => {
   await init(app, { appDir: APP_DIR, store: createStore() });
   for (const path of [
     "get /api/permissions", "put /api/roles/:name", "delete /api/roles/:name",
-    "put /api/users/:uid/roles", "post /api/invitations",
+    "put /api/users/:uid/roles", "post /api/invitations", "post /api/cache/clear",
   ]) {
     let status = 200;
     let body;
@@ -174,6 +200,11 @@ test("same-account remote devices manage workspace grants, not host credentials"
   assert.deepEqual(grants.body.users.guest.roles, ["admin"]);
   assert.equal((await request("delete /api/roles/:name", {}, { name: "reader" })).status, 200);
   assert.equal(lookups, 6, "each management request revalidates the caller, bypassing UID cache");
+  const cache = await request("post /api/cache/clear");
+  assert.equal(cache.status, 200);
+  assert.equal(typeof cache.body.cleared, "number");
+  assert.equal(cache.body.cache.entries, 0);
+  assert.equal(cache.body.signedIn, true);
   for (const caller of ["invited-admin", "unknown"]) {
     const result = await request("get /api/permissions", {}, {}, caller);
     assert.equal(result.status, 403);
