@@ -10,8 +10,11 @@ description: 创建 ABPilot UI skill app（React + Tailwind CSS）。Use when �
 ABPilot UI 是「左侧入口 + 右侧 iframe + 可选 AI 对话」的宿主：
 
 桌面端由托盘菜单打开独立的首次引导、工作区初始化和日志窗口，没有综合管理界面。
-每次实际启动（含自动恢复/重启）前执行 `npm i`；缺少 UI 或登录 skill 时，再执行
-`npx -y skills add abpilot-cc/skills --skill abpilot-ui-skill abpilot-login-skill --agent '*' --yes`。
+Desktop 不再内置或管理 Unity Preview；内容开发通过 `abpilot-app-unity-skill`
+在用户工作区的 `./app` 构建本地 Preview，由工作区工具启动和控制，不调用 Desktop
+Preview API，生成的可执行文件、资源包和运行凭据不提交 Git。
+每次实际启动（含自动恢复/重启）前执行 `npm i`；UI、登录、Desktop 三个 skill 中缺少任意一个时，再执行
+`npx -y skills add abpilot-cc/skills --skill abpilot-ui-skill abpilot-login-skill abpilot-desktop-skill --agent opencode --yes`。
 任一安装失败都不会启动工作区，成功后固定执行 `npm run daemon`。
 缺失的 package.json、`abpilot: "latest"` 依赖及 `daemon: "abpilot ui"`
 脚本会自动补齐；已有脚本和依赖版本保持不变。工作区脚本必须遵守桌面分配的
@@ -29,6 +32,7 @@ ABPilot 的规则与早期版本不完全相同，尤其是：
 
 - **不要给资源写死根路径**。ABPilot 可能把 UI 挂在 `/<endpoint>/<workdir>/` 前缀下，资源必须使用相对路径。
 - **不要自己拼接外部前缀**。daemon 会在转发前剥离外部前缀，浏览器侧只需要相对 URL。
+- **凭证代理的二进制下载**：像 Google Play `generatedapks.download` 这类接口，浏览器链接从运行时 API root 派生，token/key 只在服务端使用；服务端流式转发、处理背压和断连取消，设置 `no-store` 与 attachment，不把二进制解析为 JSON，不接受任意上游 URL，也不将下载等同于设备安装或发布操作。
 - **节点自动发现仅使用局域网 mDNS**；跨网络使用完整 EndpointId 或 `abpilot://open/...` 工作区链接，不提供种子发现配置。
 - **外部工作区深链需用户确认**：桌面端与移动端接收 `abpilot://open/...` 时，先展示与官网一致的安全警告、endpoint、工作区和完整链接；确认后才启动本地服务或打开目标，移动端也在确认后才保存工作区。剪贴板启动入口走同一个确认流程。不要依赖深链自动打开，也不要将分享链接视为身份验证或访问授权。
 - **桌面端复制分享链接**：托盘 `Copy Deep Link` 复制 `https://abpilot.cc/s/<endpointId>/<workhash>/`，使用完整 endpoint ID 和 16 位 workdir hash；接收端仍支持 `abpilot://open/...`，分享链接不改变外部访问权限。
