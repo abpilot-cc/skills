@@ -4,6 +4,12 @@ import test from "node:test";
 import { runInNewContext } from "node:vm";
 
 const source = readFileSync(new URL("../web/src/lib/api.ts", import.meta.url), "utf8");
+
+test("Open uses the same workspace deep link as Copy", () => {
+  const page = readFileSync(new URL("../web/src/pages/AccountPage.tsx", import.meta.url), "utf8");
+  assert.match(page, /<CopyButton value=\{workspace\.deepLink\} \/>/);
+  assert.match(page, /<a\s+href=\{workspace\.deepLink\}[^>]*>\s*Open\s*<\/a>/);
+});
 const rootCode = source.split("export class ApiError")[0].replace("export const apiRoot", "const apiRoot");
 
 test("login entry uses the iframe's hash router", () => {

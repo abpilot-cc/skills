@@ -138,8 +138,8 @@ endpoint 注册、注销及受限的账号查询。skill 不保存第二份 toke
 - 删除本机 endpoint 时只清掉本地注册信息并保留登录态，卡片顶部出现
   **Register this endpoint** 按钮可重新注册；删除其他账号的 endpoint 由服务端
   返回 403，页面提示 `not_your_endpoint`。
-- “Open” 在移动端走 `window.ABPILOT.open`，桌面/浏览器新窗口打开网关 URL；
-  每行也提供 `abpilot://open/<endpoint>/<hash>/` 深链的复制按钮。
+- “Open” 和 “Copy” 使用同一条 `abpilot://open/<endpoint>/<hash>/` 深链。
+  点击 “Open” 由系统唤起 ABPilot，无需网关 URL。
 
 换一个登录 skill（或完全不装）不影响 daemon、桌面端和移动端：它们只提供
 endpoint / manifest / pin 原语，账号归属只存在于本 skill。

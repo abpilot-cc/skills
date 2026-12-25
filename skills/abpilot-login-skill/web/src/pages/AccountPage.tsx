@@ -36,19 +36,6 @@ function shortEndpoint(value: string) {
   return value.length > 16 ? `${value.slice(0, 12)}…` : value;
 }
 
-// A workspace opens in a new window. Inside the mobile app the bridge opens a
-// stacked WebView instead, so use it when present.
-function openWorkspace(url: string | null) {
-  if (!url) return;
-  const bridge = (window as unknown as { ABPILOT?: { open?: (target: string) => void } })
-    .ABPILOT;
-  if (bridge && typeof bridge.open === "function") {
-    bridge.open(url);
-    return;
-  }
-  window.open(url, "_blank", "noopener,noreferrer");
-}
-
 function Card({
   title,
   description,
@@ -469,14 +456,12 @@ export default function AccountPage({
                               </div>
                               <div className="flex shrink-0 items-center gap-2">
                                 <CopyButton value={workspace.deepLink} />
-                                <button
-                                  type="button"
-                                  onClick={() => openWorkspace(workspace.url)}
-                                  disabled={!workspace.url}
-                                  className="inline-flex min-h-11 items-center justify-center rounded-lg border border-slate-300 bg-white px-3 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                                <a
+                                  href={workspace.deepLink}
+                                  className="inline-flex min-h-11 items-center justify-center rounded-lg border border-slate-300 bg-white px-3 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
                                 >
                                   Open
-                                </button>
+                                </a>
                               </div>
                             </li>
                           ))}
