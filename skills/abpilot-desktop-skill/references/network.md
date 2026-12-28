@@ -48,14 +48,16 @@ Routes below are relative to `/built-in/v1/network/`. Send JSON.
 | --- | --- |
 | `GET status` | `signedIn`, `proxy` (enabled, running, address, mode), `sharing` (enabled, running, internet, allowCidrs), inbound/outbound connection counts and `configRevision`. Signed-out responses contain only disabled switches and `signedIn:false`. |
 | `PATCH proxy` | `{"enabled":true}` or `false` in the same field. Returns status. Only applications explicitly pointed at the mixed port use it. |
-| `PATCH sharing` | Partial object with `enabled`, `internet`, `allowCidrs` (array of CIDR strings). Returns status. Omitted fields are preserved. A supplied array replaces the old list. Changing policy closes existing inbound tunnels. |
+| `PATCH sharing` | Partial object with `enabled`, `udp`, `internet`, `allowCidrs` (array of CIDR strings). Returns status. Omitted fields are preserved. A supplied array replaces the old list. Changing policy closes existing inbound tunnels. |
 | `GET endpoints` | `endpoints` lists other registered devices on this account. Each has `endpointId`, optional local alias `name`, and unprobed `online:null`, `sharing:null`. |
-| `POST endpoints/test` | `{"endpointId":"<full ID>"}`. Returns `online`, `sharing`, `transport` (direct/relay if known) and `latencyMs` (path RTT). A failed probe means unknown, not necessarily offline. |
+| `POST endpoints/test` | `{"endpointId":"<full ID>"}`. Optional `network:"udp"` tests v2 instead of TCP. Returns `online`, protocol-specific `sharing`, `transport` (direct/relay if known) and `latencyMs` (path RTT). A failed probe means unknown, not necessarily offline. |
 | `GET config` | `{revision,config}` for this account. Always read before editing. |
 | `POST config/validate` | Send `{revision,config}`. Checks rules, targets, and endpoint membership. `{"ok":true}` does not change anything. |
 | `PUT config` | Send the same complete validated object, including revision. Returns the applied configuration and new revision. Does not turn on proxy or sharing. |
-| `POST match` | `{"host":"git.company.internal","port":443}` returns `rule`, `outbound`, resolved `endpointId` or null and `dns`. Evaluates the active config without connecting to the destination. IP rules may cause local DNS queries. |
-| `GET connections` | `connections`: active `id`, `direction`, `endpointId`, `host`, `port`, `sentBytes`, `receivedBytes` for each flow. Report only requested details. |
+| `POST match` | `{"host":"git.company.internal","port":443,"network":"udp"}` returns `rule`, `outbound`, resolved `endpointId` or null and `dns`. The optional network defaults to `tcp`. Evaluates the active config without connecting to the destination. IP rules may cause local DNS queries. |
+| `GET connections` | `connections`: active `id`, `network` (`tcp` or `udp`), `direction`, `endpointId`, `host`, `port`, `sentBytes`, `receivedBytes` for each flow. Report only requested details. |
+| `GET tun/interfaces` | Local signed-in inventory of non-loopback interface names, indices and addresses. It can include virtual interfaces. |
+| `POST tun/preflight` | `{"index":7}` using the actual physical interface index. Opens temporary test sockets, verifies binding and rebind. Does not change routes, activate TUN or verify system bypass. |
 | `DELETE connections/<id>` | Use an exact ID from the current listing. Cancels that flow. Verify by reading the listing again. |
 
 ### Safety and updates
@@ -110,7 +112,10 @@ never run YAML tags, scripts or provider downloads. The `abpilot` outbound,
 ```
 
 - First match wins. `DOMAIN-SUFFIX` includes the domain itself and subdomains.
-  Use ASCII/punycode names. `DST-PORT` accepts one TCP port. Put a single
+  Use ASCII/punycode names. `DST-PORT` and `SRC-PORT` accept a single port or
+  inclusive range (`8000-8080`). `SRC-IP-CIDR` accepts either IP family.
+  Source means the actual local client socket. Pass `source:"127.0.0.1:12345"`
+  to `POST match` to simulate it; absent sources skip those rules. Put a single
   `MATCH` last in rule mode. New accounts default to `MATCH,DIRECT`.
 - A `select` group uses `selected` or its first member. Members may reference
   named endpoints, `DIRECT`, `REJECT`, or previously declared groups.
@@ -121,9 +126,61 @@ never run YAML tags, scripts or provider downloads. The `abpilot` outbound,
 - `no-resolve` avoids looking up a hostname for that IP rule. Without it,
   Desktop may resolve locally and pin the matched IP. Place domain rules
   first for private DNS. Use HTTP CONNECT or `socks5h` to preserve hostnames.
-- No UDP, TUN, automatic system proxy, GEOIP, GEOSITE, providers or third-party
+- No TUN, automatic system proxy, GEOIP, GEOSITE, providers or third-party
   proxy types in this version.
 
+### UDP
+
+- A boolean `status.proxy.udp` indicates support. Set top-level `config.udp`
+  through validate/PUT to permit SOCKS5 UDP ASSOCIATE on the mixed listener.
+  It defaults to false; TCP-only clients need no changes. The local relay
+  accepts unfragmented SOCKS frames from one client IP/port for the lifetime
+  of the control socket. A routing config change closes existing associations.
+- Insert `NETWORK,UDP,Office` or `NETWORK,TCP,DIRECT` before MATCH where
+  appropriate. Other rules match both. Test the UDP exit separately. A
+  failed v2 handshake never falls back to a direct socket.
+- Only after explicit local approval at the exit, `PATCH sharing` with
+  `{"udp":true}` to add UDP to the existing sharing policy. Both `enabled`
+  and `udp` must be true. The preference persists while sharing is switched
+  off. Use `{"udp":false}` to revoke it. Existing address restrictions apply.
+- UDP mappings expire after 60 s idle (10 s for destination port 53).
+  A route test does not send UDP traffic or prove the target is reachable.
+
+## TUN readiness
+
+`status.tun.available` is currently false. Do not attempt to enable a system
+route, install drivers or interpret a socket preflight as permission to do so.
+
+## Local DNS
+
+Check `GET status` for `dns.running` and `dns.leases`. Read the config, merge
+this optional `dns` object, validate and apply with the current revision:
+
+```json
+{"enable":true,"listen":"127.0.0.1:1053","nameserver":"192.0.2.53:53","enhanced-mode":"fake-ip","fake-ip-filter":["+.example.org"]}
+```
+
+Replace the example with a trusted literal TCP DNS server address. The proxy
+switch controls both listeners. Point only proxy-aware clients at this UDP/TCP
+loopback port. Do not change OS DNS. `POST dns/test` accepts
+`{"host":"example.org","ipv6":false,"network":"udp"}` to run the decision
+and resolution in-process without a source address. `DELETE dns/cache` drops
+fake mappings; refresh client caches too. These calls require local Desktop auth.
+
+- Rules match the queried name, client protocol and port 53. No recursive
+  IP lookups for DNS policy. REJECT returns REFUSED. `redir-host` forwards
+  over plain TCP directly or through the selected same-account TCP exit.
+  Peer failure returns SERVFAIL. The exit-to-resolver hop is unencrypted.
+  Real IP connections subsequently use IP rules; preserve the domain with
+  SOCKS5h for domain-based routing.
+- `fake-ip` synthesizes A/AAAA (198.18.0.0/16, fdab:5017:1::/112), suppresses
+  HTTPS/SVCB hints, and restores names before routing. 8,192 names in memory,
+  30 s answer TTL, 5 min lease. Exact names or `+.` suffixes in `fake-ip-filter`
+  use real answers. Single labels, localhost and `.local` use the OS resolver.
+  Check VPN routes for overlap separately; startup checks interface subnets.
+- Put private domains before IP rules or use `no-resolve` to avoid local
+  lookups during subsequent connections. DoH/DoT and other application
+  resolvers bypass this listener. No DNSSEC validation or OS interception.
 ## Examples
 
 - “Route GitHub via Office”: resolve Office on this account, merge
