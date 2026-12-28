@@ -158,6 +158,7 @@ React skill app（新 UI 必须使用）：
   "abpilot": {
     "plugin": "index.js",
     "title": "My Skill",
+    "section": "Tools",
     "icon": "dashboard",
     "description": "Shown in the sidebar",
     "external": {
@@ -176,6 +177,7 @@ React skill app（新 UI 必须使用）：
 - `type`：必须是 `"module"`。
 - `abpilot.plugin`：入口文件，相对 `app/`；静态 app 可以省略。
 - `abpilot.title` / `icon` / `description`：侧栏展示。`icon` 可以用内置图标名，也可以用 `https://...` 或绝对路径图片。
+- `abpilot.section`：可选的侧栏分组名，静态和 JS 应用均支持。`app.reg({ section: "Tools" })` 可单独覆盖入口，空字符串取消分组。分组按首次出现排序，组内保留应用顺序，未分组入口归到末尾的 `Other`。可见入口都未分组时不显示标题。搜索支持组名，侧栏折叠后隐藏标题。
 - `abpilot.external`：该 skill 的外部访问默认策略。完整路径、从站点根开始写；详见「外部访问」。
 - `abpilot.auth`：可选。声明登录入口后，宿主会在侧栏底部显示登录/用户信息；详见「登录」。
 - `abpilot.plugin` / `abpilot.title` 等字段统一写在 `abpilot` 下，侧栏与入口都读这一份。
@@ -242,6 +244,8 @@ export default function init(app, ctx) {
   模型提供器由宿主 AI 面板模型选择旁的 **Manage model providers** 图标管理；密钥、OAuth 和账号切换交给
   OpenCode 保存。`/api/opencode/providers` 与 AI 对话使用相同权限，获准聊天的远端
   用户也能添加、切换和移除提供器账号；变更影响宿主所有工作区的 OpenCode。
+  仅本机可用 **Add provider** 新增 OpenAI 兼容端点（`action: "add"`），写入 OpenCode 全局配置，
+  密钥由 OpenCode 单独保存。接口的 `canAdd` 表示是否可新增端点。
   此接口仅返回脱敏元数据，原始代理的 credential/integration 路由仍仅限本机。
   skill 不应将凭证放入浏览器或 `ctx.store` 来替代它。
 - iframe 按钮要在当前标签页打开会话时，拿到 sessionID 后调用
@@ -258,6 +262,18 @@ export default function init(app, ctx) {
 - 声明 `abpilot.auth` 的账号 provider 可选用服务端 `ctx.desktopAccount`：`available()`、
   `session()`（资料和会话代次）及 `request()`（受限的账号操作）。不要把它直接转发给
   浏览器；客户端登录优先使用当前设备的原生 `ABPILOT.login()`。
+- `abpilot-srv-skill` 专用的服务端 `ctx.desktopSrv(req, operation)` 复用 Desktop
+  登录。省略 operation 读取公开账号；业务请求带 `X-Srv-Account` 防止误用已切换的账号。
+  宿主将外部调用的 `checkPermissions` UID 与 Desktop 账号绑定。Desktop 校验会话代次，
+  向固定的 srv 地址转发 `{method, path, body?}` 并附加登录凭证，返回
+  `{status, body, retryAfter?}`。新增 JSON 业务路由在 skill 注册并校验参数，权限由
+  srv 判断，无需修改 Desktop。账号相关的 `/auth`、`/endpoints` 和 `/invitations`
+  保留原有专用流程。不要声明第二个登录 provider 或直接转发浏览器指定的任意路径。
+  Service Admin 的 UI 与 AI 共用路由实现，`api/ai/manifest` 列出全部操作。
+  Athena 查询使用 `v2/apps/:id/events/query`，积分账单读取使用 `v2/billing/`，
+  分别授权。直接展示 srv 返回的六位小数积分，`null` 表示尚未计量。
+  事件 SQL 只经 Desktop 提交给 srv，不能传入 `ctx.db`；提交可能计费，遇到
+  `202` 要保留 `queryId`，按照 `Retry-After` 用 GET 轮询，禁止自动重发 POST。
 - `ctx.external`：当前 skill 的外部访问状态与策略。
 - `ctx.store`：ABPilot UI 的共享本地存储，按 skill 名隔离（见「本地存储」）。
 - `ctx.db`：宿主管理的共享 SurrealDB 服务端能力，提供
@@ -631,6 +647,8 @@ export default function init(app, ctx) {
 
 ## 4. 界面规则
 
+移动端工作区顶层页面可监听 `window` 的 `abpilot:resume` 事件，在网关检查后补拉状态、恢复已断开的 WebSocket 或 SSE。事件不携带身份信息，也不保证对端在线；保留正常连接与草稿。iframe 内仍需处理自身的连接关闭、重试和可见性变化。
+
 skill 页面位于 ABPilot 的右侧 iframe，移动端 WebView 中则可能直接占满内容区。布局和样式使用 Tailwind utility；不要新增组件级 CSS 文件或内联 `style`，除非是 Tailwind 无法表达的安全区、第三方样式适配等少数情况。
 
 ### 不要做标题栏（必须）
@@ -695,6 +713,10 @@ body,
 
 ## 5. 移动端 WebView 兼容规则
 
+Desktop 仅向同账户注册的远端设备列出工作区；无法确认归属时，端点的
+`/manifest.json` 返回 HTTP 200 和 `workspaces: []`。空列表不能用来判断设备离线。
+已知链接仍由工作区服务执行访问控制，工作区自己的标题文档不受此发现规则影响。
+
 ABPilot 移动端会从 `GET <gateway>/manifest.json` 读取 `endpointId` 和工作区 hash，然后直接打开：
 
 ```text
@@ -741,6 +763,7 @@ window.ABPILOT.login()    // Promise<{ id, name, email } | null>，取消时为 
 - 需要初始化时机时可以监听一次 `abpilot:ready` 事件（`event.detail` 与上面字段一致，包含 `user`）。桌面 iframe 和普通浏览器里没有这个对象，功能必须能降级。
 - **打开新的 WebView**：用 `ABPILOT.open(url)`。相对路径按当前页面解析；以 `/` 开头的路径按当前工作区解析（不是网关根）。工作区内的地址会作为新的工作区视图打开（仍可复制 `abpilot://` 深链）；其他源的地址在通用 WebView 中打开。新页面同样有右上角三点菜单（复制 URL、关闭），栈式叠加，关闭即返回上一页。
 - 兜底：iOS 上不调用 API 时，`target="_blank"` 与 `window.open(...)` 也会打开新的 WebView（Android 暂不支持），但它们无法补全工作区前缀，因此**推荐显式调用 `ABPILOT.open()`**，并避免使用根路径 `/xxx`。
+- 移动端支持 `ABPILOT.open("abpilot://open/<endpoint>/<workhash>/")`，用户确认后打开工作区，保留深链的路径、查询参数和锚点。
 - 不要把 `ABPILOT.open()` 当作唯一入口：核心跳转仍要能用普通 `<a href>` / `location` 在桌面环境工作。
 
 ### viewport 与安全区
@@ -1031,6 +1054,10 @@ ctx.external.gate((req, res) => {
 
 ### AI / 网关能力的注意事项
 
+AI 对话中可用工作区相对路径引用预览图，例如 `![预览](.abpilot/preview/result.png)`。拥有 `chat` 权限的调用方可通过宿主的 `api/opencode/workspace-image` 读取工作区内的 PNG、JPEG、GIF 或 WebP（最大 20 MB）。不要把敏感图片放在共享工作区内。
+
+在 AI 对话中用工作区相对路径链接文件，例如 `[报告](docs/report.md)`。拥有 `chat` 权限的用户可通过 `api/opencode/workspace-file` 读取工作区内的 UTF-8 文本（按纯文本显示）和上述图片，单个文件最大 20 MB。文件和图片均拒绝路径越界、符号链接、硬链接、隐藏文件和常见敏感路径。文本检查只能识别部分凭据格式，不能依赖它保护所有秘密。
+
 外部策略的 `chat` 和 `gateway` 是全局能力。如果 skill 自己的 API 会调用 `ctx.ai` 或 `ctx.gateway`，先检查：
 
 ```js
@@ -1088,6 +1115,7 @@ export default function init(app, ctx) {
     app.auth.setUser({
       id: user.id,
       name: user.name,
+      nickname: user.nickname, // 可选，非空时优先用作侧栏显示名。权限判断仍使用稳定的 id。
       avatar: user.avatar, // 可选，http(s) 或相对路径
       email: user.email,   // 可选
     });
