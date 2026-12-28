@@ -8,7 +8,7 @@ type Grants = Record<string, Level>;
 type Snapshot = {
   owner: string;
   roles: Record<string, Grants>;
-  users: Record<string, { email?: string; roles: string[] }>;
+  users: Record<string, { nickname?: string; email?: string; roles: string[] }>;
   skills: string[];
 };
 const control = "min-h-11 rounded-lg border border-slate-300 bg-white px-3 text-base dark:border-slate-700 dark:bg-slate-900";
@@ -159,6 +159,7 @@ export default function PermissionsPage() {
         <h2 className="text-sm font-semibold">Users</h2>
         <p className="mt-2 break-all text-sm">{data.owner} — admin (workspace owner)</p>
         {Object.entries(data.users).map(([uid, user]) => <div key={uid} className="mt-4">
+          {user.nickname && <p className="break-all text-sm font-medium">{user.nickname}</p>}
           <p className="break-all text-sm">{user.email ?? uid}</p>
           {user.email && <p className="break-all text-xs text-slate-500">{uid}</p>}
           {rolePicker(user.roles, (roles) => void run(() =>

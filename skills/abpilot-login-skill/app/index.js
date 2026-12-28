@@ -264,8 +264,18 @@ export default async function init(app, ctx) {
 
   app.get(
     "/api/state",
-    route(async (req) => ({ ...(await service.state()), localDesktopLogin: !!desktopAccount && isLocalRequest(req) }))
+    route(async (req) => {
+      const local = isLocalRequest(req);
+      return { ...(await service.state()), canEditNickname: local, localDesktopLogin: !!desktopAccount && local };
+    })
   );
+
+  app.put("/api/nickname", route(async (req) => {
+    requireLocal(req);
+    requireJson(req);
+    const body = await readJsonBody(req);
+    return service.updateNickname(body?.nickname);
+  }));
 
   // Direct loopback workspace pages aren't served by the browser gateway.
   // Only those local clients may open *this* Desktop's login window.

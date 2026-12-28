@@ -28,8 +28,7 @@ function formatDate(value: string | null | undefined) {
 }
 
 function initial(state: AccountState) {
-  const source = state.user?.email ?? state.user?.user_id ?? "?";
-  return source.slice(0, 1).toUpperCase();
+  return Array.from(state.name || state.user?.email || "?")[0].toUpperCase();
 }
 
 function shortEndpoint(value: string) {
@@ -95,6 +94,8 @@ export default function AccountPage({
   const navigate = useNavigate();
   const [tab, setTab] = useState<TabID>("account");
   const [busy, setBusy] = useState<string | null>(null);
+  const [draft, setDraft] = useState<string | null>(null);
+  useEffect(() => setDraft(null), [state.user?.user_id, state.user?.nickname]);
   const [deviceBusy, setDeviceBusy] = useState(false);
   const [confirmDeletion, setConfirmDeletion] = useState<string | null>(null);
   const [workspaces, setWorkspaces] = useState<WorkspaceList | null>(null);
@@ -131,6 +132,22 @@ export default function AccountPage({
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
   }, [tab, workspacesError, loadWorkspaces]);
+
+  async function saveNickname() {
+    setBusy("nickname");
+    try {
+      const result = await api<AccountState>("nickname", {
+        method: "PUT", body: JSON.stringify({ nickname: draft }),
+      });
+      onState({ ...state, ...result });
+      setDraft(null);
+      onNotice("Nickname updated.");
+    } catch (err) {
+      onNotice(errorMessage(err));
+    } finally {
+      setBusy(null);
+    }
+  }
 
   async function refresh() {
     setBusy("refresh");
@@ -170,7 +187,7 @@ export default function AccountPage({
       // removed device is gone from this list. Apply both locally: confirming a
       // delete must not re-read /api/state or re-dial every device through
       // /api/workspaces just to make one row disappear.
-      onState(result);
+      onState({ ...state, ...result });
       setWorkspaces((current) =>
         current
           ? {
@@ -291,7 +308,8 @@ export default function AccountPage({
                   {initial(state)}
                 </div>
                 <div className="min-w-0 flex-1">
-                  <p className="truncate text-base font-medium">{state.user?.email ?? state.name}</p>
+                  <p className="break-all text-base font-medium">{state.name}</p>
+                  <p className="break-all text-sm">{state.user?.email}</p>
                   <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">User ID</p>
                   <p className="break-all font-mono text-xs text-slate-600 dark:text-slate-300">
                     {state.user?.user_id ?? "—"}
@@ -301,6 +319,21 @@ export default function AccountPage({
                   </p>
                 </div>
               </div>
+              {state.canEditNickname && (
+                <form className="mt-4 flex flex-wrap items-end gap-2"
+                  onSubmit={(event) => { event.preventDefault(); void saveNickname(); }}>
+                  <label className="min-w-0 flex-1 text-sm">
+                    Nickname
+                    <input className="mt-1 block min-h-11 w-full rounded-lg border border-slate-300 bg-transparent px-3 text-base"
+                      autoComplete="nickname" required disabled={busy !== null}
+                      value={draft ?? state.name} onChange={(event) => setDraft(event.target.value)} />
+                  </label>
+                  <button type="submit" className="min-h-11 rounded-lg bg-sky-600 px-4 text-sm font-medium text-white disabled:opacity-50"
+                    disabled={busy !== null || !draft?.trim() || draft.trim() === state.name}>
+                    {busy === "nickname" ? "Saving…" : "Save"}
+                  </button>
+                </form>
+              )}
               <div className="mt-4 flex flex-wrap gap-2">
                 <button
                   type="button"
@@ -489,7 +522,7 @@ export default function AccountPage({
 
       <StatusBar>
         {state.signedIn
-          ? `Signed in as ${state.user?.email ?? state.user?.user_id ?? state.name} · endpoint ${
+          ? `Signed in as ${state.name} · endpoint ${
               state.endpoint.registered ? "registered" : "not registered"
             }`
           : "Signed out · sign in to register this endpoint"}

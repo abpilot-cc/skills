@@ -9,7 +9,7 @@ function fixture() {
   const options = {
     store, workspace: "/workspace/a", account: async () => current,
     resolveUid: async (endpoint) => ({ uid: { own: "owner", guest: "guest", other: "other" }[endpoint] ?? null }),
-    invite: async () => ({ uid: "guest", sent: true }),
+    invite: async () => ({ uid: "guest", nickname: "Friend", sent: true }),
   };
   return { service: createPermissions(options), options, setAccount: (v) => { current = v; } };
 }
@@ -40,7 +40,9 @@ test("email invitations bind UID to multiple roles; max grant and admin-only AI"
   await service.saveRole("editor", { notes: "write", calendar: "none" });
   await service.inviteUser("Friend@example.com", ["reader", "editor"]);
   assert.equal((await service.list()).users.guest.email, "friend@example.com");
+  assert.equal((await service.list()).users.guest.nickname, "Friend");
   let result = await service.resolve({ endpointId: "guest", skillApp: "notes" });
+  assert.equal(result.nickname, "Friend");
   assert.equal(result.permission, "write");
   assert.equal(result.chat, false);
   assert.equal((await service.resolve({ endpointId: "guest", skillApp: "calendar" })).permission, "write");

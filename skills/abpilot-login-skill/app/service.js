@@ -4,6 +4,7 @@
 //   POST /auth/request-code   email -> one-time code
 //   POST /auth/verify-code    email + code -> JWT (+ user)
 //   GET  /auth/me             validate the stored JWT
+//   PUT  /auth/me             update the signed-in user's nickname
 //   POST /endpoints           register this iroh endpoint under the account
 //   GET  /endpoints/:name     endpoint -> uid (used for same-account access)
 //   DELETE /endpoints/:name   remove the endpoint on sign-out
@@ -69,6 +70,7 @@ function normalizeUser(raw) {
   return {
     user_id: id || email,
     email: email || null,
+    nickname: typeof value.nickname === "string" ? value.nickname.trim() || null : null,
     status: typeof value.status === "string" ? value.status : null,
   };
 }
@@ -77,7 +79,7 @@ function displayName(user) {
   if (!user) return "";
   const email = user.email ?? "";
   const local = email.includes("@") ? email.slice(0, email.indexOf("@")) : email;
-  return local || user.user_id;
+  return user.nickname || local || user.user_id;
 }
 
 function normalizeAuthUrl(value) {
@@ -231,10 +233,12 @@ export function createAccountService(options = {}) {
         account = null;
         return null;
       }
-      if (account?.desktopSession !== session.sessionKey) {
+      const user = normalizeUser({ ...session.user, user_id: session.user.id });
+      if (account?.desktopSession !== session.sessionKey ||
+          account.user.nickname !== user.nickname || account.user.email !== user.email) {
         account = {
           desktopSession: session.sessionKey,
-          user: normalizeUser({ user_id: session.user.id, email: session.user.email }),
+          user,
           endpoint: endpointId(), endpointUid: session.user.id,
         };
         syncAuthUser();
@@ -263,6 +267,7 @@ export function createAccountService(options = {}) {
       auth.setUser({
         id: account.user.user_id,
         name: displayName(account.user),
+        nickname: account.user.nickname ?? undefined,
         email: account.user.email ?? undefined,
       });
     } else {
@@ -300,6 +305,7 @@ export function createAccountService(options = {}) {
         const error = new ApiError(result.status || 502, result.body?.error || "account_error",
           result.body?.message || "Desktop account request failed.");
         error.uid = result.body?.uid;
+        error.nickname = result.body?.nickname;
         throw error;
       }
       return result;
@@ -347,6 +353,7 @@ export function createAccountService(options = {}) {
         payload?.message ?? `Auth service returned HTTP ${response.status}`
       );
       if (typeof payload?.uid === "string") error.uid = payload.uid;
+      if (typeof payload?.nickname === "string") error.nickname = payload.nickname;
       throw error;
     }
     return { status: response.status, body: payload };
@@ -971,6 +978,7 @@ export function createAccountService(options = {}) {
         ? {
             user_id: current.user.user_id,
             email: current.user.email ?? null,
+            nickname: current.user.nickname ?? null,
           }
         : null,
       expiresAt: current?.expiresAt ?? null,
@@ -1189,13 +1197,43 @@ export function createAccountService(options = {}) {
     return { ...(await state()), endpointRemoved, message };
   }
 
-  async function refresh() {
-    if (desktop) return state();
+  async function updateNickname(value) {
+    const nickname = typeof value === "string" ? value.trim() : "";
+    if (!/[^\s\p{Cf}]/u.test(nickname) || /[\p{Cc}\p{Cs}\p{Zl}\p{Zp}]/u.test(nickname) ||
+        Array.from(nickname).length > 254) {
+      throw new ApiError(400, "invalid_nickname", "Enter a single-line nickname of 1–254 characters.");
+    }
     const current = await loadAccount();
+    const token = sessionKey(current);
+    if (!token) throw new ApiError(401, "unauthorized", "Sign in first.");
+    const result = await srv("/auth/me", { method: "PUT", token, body: { nickname } });
+    const user = normalizeUser(result.body?.user);
+    if (sessionKey(await loadAccount()) !== token) {
+      throw new ApiError(409, "session_changed", "Account changed. Refresh and try again.");
+    }
+    if (!user?.nickname || user.user_id !== current.user.user_id) {
+      throw new ApiError(502, "invalid_response", "The auth service returned an invalid profile.");
+    }
+    if (!desktop) {
+      current.user = user;
+      await writeAccount(current);
+      syncAuthUser();
+    }
+    return state();
+  }
+
+  async function refresh() {
+    const current = await loadAccount();
+    if (desktop) {
+      if (current) await srv("/auth/me", { token: sessionKey(current) });
+      return state();
+    }
     if (!current?.token) return state();
     try {
+      const previousUser = current.user;
       const result = await srv("/auth/me", { token: current.token });
-      if (account?.token !== current.token) return state();
+      // A background refresh must not undo an edit completed while it waited.
+      if (account !== current || current.user !== previousUser) return state();
       const user = normalizeUser(result.body?.user);
       if (user) current.user = user;
       current.checkedAt = new Date().toISOString();
@@ -1291,7 +1329,9 @@ export function createAccountService(options = {}) {
         })).body;
       } catch (err) {
         // srv preserves a reserved UID even when this inviter is rate-limited.
-        if (err.status === 429 && err.uid) return { uid: err.uid, sent: false };
+        if (err.status === 429 && err.uid) {
+          return { uid: err.uid, ...(err.nickname ? { nickname: err.nickname } : {}), sent: false };
+        }
         throw err;
       }
     },
@@ -1300,6 +1340,7 @@ export function createAccountService(options = {}) {
     resetAuthUrl,
     requestCode,
     verifyCode,
+    updateNickname,
     signOut,
     refresh,
     restore,

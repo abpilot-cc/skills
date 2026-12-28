@@ -80,7 +80,10 @@ export function createPermissions({ store, workspace, account, resolveUid, invit
       const selected = validateRoles(data, roles);
       const result = await invite(email);
       if (!result.uid) throw new ApiError(502, "invalid_response", "The invitation did not return a UID.");
-      data.users[result.uid] = { email: String(email).trim().toLowerCase(), roles: selected };
+      const nickname = result.nickname || data.users[result.uid]?.nickname;
+      data.users[result.uid] = {
+        email: String(email).trim().toLowerCase(), ...(nickname ? { nickname } : {}), roles: selected,
+      };
       return { invitation: result };
     });
   }
@@ -131,8 +134,9 @@ export function createPermissions({ store, workspace, account, resolveUid, invit
           : Math.max(0, ...roles
               .flatMap((role) => Object.values(data.roles[role] ?? {}))
               .map((level) => LEVELS.indexOf(level)));
-      const email = uid === current.user.user_id ? current.user.email : data.users[uid]?.email;
-      return { ...denied, uid, ...(email ? { email } : {}), roles, admin, chat: admin, permission: LEVELS[rank] };
+      const { email, nickname } = (uid === current.user.user_id ? current.user : data.users[uid]) ?? {};
+      return { ...denied, uid, ...(email ? { email } : {}), ...(nickname ? { nickname } : {}),
+        roles, admin, chat: admin, permission: LEVELS[rank] };
     } catch {
       return denied;
     }

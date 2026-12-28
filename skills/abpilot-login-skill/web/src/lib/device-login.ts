@@ -1,4 +1,4 @@
-type Profile = { id: string; name?: string; email?: string | null };
+type Profile = { id: string; name?: string; nickname?: string | null; email?: string | null };
 type Session = { user: Profile | null; ready: boolean; open: boolean };
 export type DeviceLogin = {
   platform?: string;

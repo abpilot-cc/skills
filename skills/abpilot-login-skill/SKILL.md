@@ -18,14 +18,19 @@ endpoint 注册到账号名下；退出时删除该 endpoint 并清掉本地 tok
 
 ## 工作区权限管理
 
-账号页新增 **Permissions**：
+账号页 **Account** 显示昵称、邮箱和 UID。本机可编辑昵称，去掉首尾空白后须为
+1–254 个字符的非空单行文本。保存后同步更新 CLI 侧栏。旧账号未返回昵称时，
+显示名回退到邮箱前缀或 UID。昵称仅用于展示，权限始终按 UID 判断。
+
+账号页 **Permissions**：
 
 - 默认角色 `admin`（所有 skill app 读写、AI 对话）和 `anonymous`（必须已登录，
   默认无权限；不是未登录访客）。内置角色不可删除，admin 权限不可修改。
 - 可以创建/删除自定义角色，逐个 skill app 设置 `none`（无权限）、`read`（只读）、
   `write`（读写）。用户可关联多个角色，取最高权限；没有关联角色时使用 anonymous。
 - **Invite by email** 调用 srv `POST /invitations`，用返回的 UID 保存角色关联。
-  服务返回 `429` 且包含 UID 时仍可保存角色，不重复发送邮件（`sent:false`）。
+  保存邀请响应中的昵称并在用户列表显示。服务返回 `429` 且包含 UID 时仍可保存
+  昵称和角色，不重复发送邮件（`sent:false`）。
   之后可在 Users 中调整多个角色；取消全部角色退回 anonymous。
 - 共享 `ctx.store` 中使用 `permissions:<workspace-sha256>:<owner-uid>` 隔离工作区和
   所有者。退出不会删除角色；重新登录同账号恢复，换账号不会继承旧账号授权。
@@ -83,6 +88,7 @@ skills/abpilot-login-skill/
 | POST | `/auth/request-code` | `{email}` → 发送 6 位验证码 |
 | POST | `/auth/verify-code` | `{email, code}` → `{token, token_type, expires_in, user}` |
 | GET | `/auth/me` | `Bearer` → 当前用户（启动时校验） |
+| PUT | `/auth/me` | `Bearer` + `{nickname}` → 更新后的当前用户，需要 `/auth/me` 授权 |
 | POST | `/auth/identity` | `Bearer + {endpoint}` → 绑定该 endpoint 的短期 Ed25519 断言（约 10 分钟） |
 | GET | `/.well-known/abpilot-identity.json` | JWKS，工作区宿主离线验签用 |
 | POST | `/endpoints` | `{endpoint}` → 注册当前 endpoint，返回 `uid` |
@@ -209,6 +215,7 @@ endpoint 列表（`GET /endpoints`）在内存中缓存 60 秒，登录/退出�
 | GET | `/api/ai/endpoints` | 面向 AI：当前账号的 endpoint 列表（未登录返回空列表） |
 | GET | `/api/ai/workspaces` | 面向 AI：账号下各 endpoint 及其工作区（未登录返回空列表） |
 | POST | `/api/refresh` | `GET /auth/me` 校验会话，并补注册 endpoint |
+| PUT | `/api/nickname` | 仅本机，`{nickname}` → 更新后的账号状态；`GET /api/state` 的 `canEditNickname` 指示是否为本机 |
 | POST | `/api/cache/clear` | 清空 endpoint→uid 权限缓存（本机或同账号远端设备），不退出登录；返回 `cleared + state` |
 | POST | `/api/login/request-code` | `{email}` |
 | POST | `/api/login/verify` | `{email, code}`；返回 `state + warning` |
@@ -234,7 +241,7 @@ endpoint 列表（`GET /endpoints`）在内存中缓存 60 秒，登录/退出�
 ```json
 {
   "signedIn": true,
-  "user": { "user_id": "usr_3k8pq7zr4m2n", "email": "user@example.com" },
+  "user": { "user_id": "usr_3k8pq7zr4m2n", "email": "user@example.com", "nickname": "小明" },
   "expiresAt": "2026-12-16T08:00:00.000Z",
   "endpoint": {
     "local": "6a26025b0375bfb57ffb4573e94cf88ae2ade84a4e929810b08426218932d797",

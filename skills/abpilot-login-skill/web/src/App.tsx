@@ -120,7 +120,7 @@ export default function App() {
       <main className="min-h-dvh space-y-4 bg-slate-50 p-4 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
         <h1 className="text-xl font-semibold">Device account</h1>
         <p role="status">{error ?? (device === undefined ? "Checking device sign-in…" :
-          profile ? `Signed in as ${profile.email || profile.name || profile.id}. The workspace host is signed out.` :
+          profile ? `Signed in as ${profile.nickname || profile.email || profile.name || profile.id}. The workspace host is signed out.` :
           !device ? "Open this workspace in ABPilot to sign in." : notice ?? `Continue in ${host} to sign in on this device.`)}</p>
         {device && !profile && <button type="button" disabled={signingIn} onClick={() => void deviceSignIn()}
           className="min-h-11 rounded-lg bg-sky-600 px-4 text-white disabled:opacity-60">

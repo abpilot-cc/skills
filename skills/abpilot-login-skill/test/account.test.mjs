@@ -23,6 +23,10 @@ test("Desktop sessions replace workspace OTP and drive permission checks without
   });
   await service.restore();
   assert.equal(auth.user.id, "alice");
+  assert.equal(auth.user.name, "a");
+  session.user.nickname = "阿丽";
+  assert.equal((await service.state()).name, "阿丽");
+  assert.equal(auth.user.nickname, "阿丽");
   assert.equal(await store.get("account"), null);
   assert.equal((await service.aiAccount()).endpoint.registered, true);
   assert.doesNotMatch(JSON.stringify(await service.state()), /instance:1|old-workspace-token/);
@@ -54,12 +58,12 @@ test("invitations use normalized email and retain the UID on a rate-limited rese
       assert.equal(url.pathname, "/invitations");
       assert.equal(init.headers.authorization, "Bearer private-token");
       assert.deepEqual(JSON.parse(init.body), { email: "friend@example.com" });
-      return json(status, status === 201 ? { uid: "guest", sent: true } : { uid: "guest", error: "rate_limited" });
+      return json(status, status === 201 ? { uid: "guest", sent: true } : { uid: "guest", nickname: "友", error: "rate_limited" });
     },
   });
   assert.deepEqual(await service.invite(" Friend@Example.com "), { uid: "guest", sent: true });
   status = 429;
-  assert.deepEqual(await service.invite("friend@example.com"), { uid: "guest", sent: false });
+  assert.deepEqual(await service.invite("friend@example.com"), { uid: "guest", nickname: "友", sent: false });
   await assert.rejects(service.invite("invalid"), { code: "invalid_email" });
 });
 
@@ -139,10 +143,15 @@ function createServer() {
         token,
         token_type: "Bearer",
         expires_in: 3600,
-        user: { user_id: uid, email: body.email },
+        user: { user_id: uid, email: body.email, nickname: "小明" },
       });
     }
 
+    if (path === "/auth/me" && method === "PUT") {
+      const uid = currentUid(init);
+      assert.ok(uid);
+      return json(200, { user: { user_id: uid, email: "user@example.com", nickname: body.nickname } });
+    }
     if (path === "/auth/me" && method === "GET") {
       if (state.meGate) await state.meGate;
       const uid = currentUid(init);
@@ -215,6 +224,20 @@ async function loggedInService(options = {}) {
   const result = await service.verifyCode("User@Example.com", "123456");
   return { service, store, auth, server, result };
 }
+
+test("nickname changes update the shared account and sidebar, preserving identity", async () => {
+  const { service, store, auth, result } = await loggedInService();
+  assert.equal(result.name, "小明");
+  for (const invalid of [" ", "\u200b", "x\ny", "😀".repeat(255), 123]) {
+    await assert.rejects(service.updateNickname(invalid), { code: "invalid_nickname" });
+  }
+  const next = await service.updateNickname("  😀星  ");
+  assert.equal(next.name, "😀星");
+  assert.equal(auth.user.name, next.name);
+  assert.equal(auth.user.id, result.user.user_id);
+  assert.equal((await store.get("account")).user.nickname, next.name);
+  assert.equal((await service.aiAccount()).user.nickname, next.name);
+});
 
 test("email login registers the local endpoint and reports the account", async () => {
   const { service, store, auth, server, result } = await loggedInService();
@@ -412,7 +435,7 @@ test("AI account view reports sign-in and endpoint without secrets", async () =>
 
   const view = await service.aiAccount();
   assert.equal(view.signedIn, true);
-  assert.deepEqual(view.user, { user_id: result.user.user_id, email: "user@example.com" });
+  assert.deepEqual(view.user, { user_id: result.user.user_id, email: "user@example.com", nickname: "小明" });
   assert.equal(typeof view.expiresAt, "string");
   assert.equal(view.endpoint.local, LOCAL_ENDPOINT);
   assert.equal(view.endpoint.name, LOCAL_ENDPOINT);
@@ -495,6 +518,18 @@ test("request-code rejects malformed email addresses locally", async () => {
     return true;
   });
   assert.equal(server.calls.length, before);
+});
+
+test("a slow session check cannot undo a saved nickname", async () => {
+  const { service, server, auth } = await loggedInService();
+  let release;
+  server.state.meGate = new Promise((resolve) => { release = resolve; });
+  const pending = service.refresh();
+  await new Promise((resolve) => setImmediate(resolve));
+  await service.updateNickname("New name");
+  release();
+  assert.equal((await pending).name, "New name");
+  assert.equal(auth.user.name, "New name");
 });
 
 test("a slow session check cannot overwrite a newer sign-in", async () => {

@@ -1,11 +1,13 @@
 export type AccountUser = {
   user_id: string;
+  nickname?: string | null;
   email: string | null;
   status: string | null;
 };
 
 export type AccountState = {
   desktopManaged?: boolean;
+  canEditNickname?: boolean;
   localDesktopLogin?: boolean;
   /** Older workspace services may not report this; absent means default. */
   authServer?: {
