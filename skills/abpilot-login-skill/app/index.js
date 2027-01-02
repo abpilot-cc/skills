@@ -245,7 +245,9 @@ export default async function init(app, ctx) {
       const page = authenticated && existsSync(deniedFile) ? deniedFile : signInFile;
       if (!existsSync(page)) return false;
       res.setHeader("Cache-Control", "no-store");
-      res.sendFile(page);
+      // Skill apps installed in a workspace live under `.agents/...`; Express
+      // treats those dot segments as private files unless dotfiles are allowed.
+      res.sendFile(page, { dotfiles: "allow" });
       return true;
     });
   }
@@ -259,7 +261,7 @@ export default async function init(app, ctx) {
     const last = String(req.path.split("/").pop() ?? "");
     if (last.includes(".") || !existsSync(indexFile)) return next();
     res.setHeader("Cache-Control", "no-cache");
-    res.sendFile(indexFile);
+    res.sendFile(indexFile, { dotfiles: "allow" });
   });
 
   app.get(

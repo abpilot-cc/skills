@@ -364,7 +364,8 @@ ctx.external.authorize(({ endpointId }) => service.authorize({ endpointId }));
 ctx.external.gate((req, res) => {
   res.setHeader("Cache-Control", "no-store");
   // req.abpilotPermission.uid 由宿主设置：null = 未登录，非空 = 已登录
-  res.sendFile(req.abpilotPermission?.uid ? deniedFile : signInFile);
+  // 工作区技能位于 `.agents/` 下，sendFile 必须允许 dotfiles。
+  res.sendFile(req.abpilotPermission?.uid ? deniedFile : signInFile, { dotfiles: "allow" });
   return true;
 });
 ```

@@ -76,18 +76,23 @@ test("the sign-in gate is registered and serves the gate page", async () => {
 
   const headers = Object.create(null);
   let served = null;
+  let sendOptions = null;
   const res = {
     setHeader(name, value) {
       headers[String(name).toLowerCase()] = value;
     },
-    sendFile(path) {
+    sendFile(path, options) {
       served = path;
+      sendOptions = options;
     },
   };
 
   assert.equal(await gate({ path: "/" }, res), true);
   assert.equal(headers["cache-control"], "no-store");
   assert.equal(served, join(APP_DIR, "gate.html"));
+  // Workspace skills live under `.agents/`, so Express must not reject the
+  // absolute file path as a private dotfile.
+  assert.equal(sendOptions?.dotfiles, "allow");
 
   const html = await readFile(served, "utf8");
   // The page raises the app login through the WebView bridge, then reloads the
@@ -103,10 +108,12 @@ test("the sign-in gate is registered and serves the gate page", async () => {
   // attaches its permission decision, and the gate serves the no-permission
   // page instead of prompting for sign-in again.
   let deniedPage = null;
+  let deniedOptions = null;
   const deniedRes = {
     setHeader() {},
-    sendFile(path) {
+    sendFile(path, options) {
       deniedPage = path;
+      deniedOptions = options;
     },
   };
   assert.equal(
@@ -117,6 +124,7 @@ test("the sign-in gate is registered and serves the gate page", async () => {
     true
   );
   assert.equal(deniedPage, join(APP_DIR, "denied.html"));
+  assert.equal(deniedOptions?.dotfiles, "allow");
   const denied = await readFile(deniedPage, "utf8");
   assert.match(denied, /No permission to open this workspace/);
   assert.match(denied, /Switch account/);
